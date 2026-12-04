@@ -269,6 +269,19 @@ test("normalizePathInput maps every accepted Windows form to one canonical drive
 	assert.equal(normalizePathInput("D:\\project", "~", "win32"), normalizePathInput("D:\\project", homedir(), "win32"));
 });
 
+test("normalizePathInput maps the Git Bash /tmp mount to the user temporary directory", () => {
+	const previous = process.env.TMP;
+	process.env.TMP = "C:\\Users\\test\\AppData\\Local\\Temp";
+	try {
+		const root = "C:\\Users\\test\\AppData\\Local\\Temp";
+		assert.equal(normalizePathInput("D:\\project", "/tmp/memory/a.md", "win32"), `${root}\\memory\\a.md`);
+		assert.equal(normalizePathInput("D:\\project", "/tmp", "win32"), root);
+	} finally {
+		if (previous === undefined) delete process.env.TMP;
+		else process.env.TMP = previous;
+	}
+});
+
 test("normalizePathInput rejects drive-relative and stream operands", () => {
 	for (const [input, message] of [
 		["C:pi-windows-path-fixture\\a.md", /drive-relative/i],
