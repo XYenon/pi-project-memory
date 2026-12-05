@@ -41,6 +41,19 @@ function canonicalWindowsPath(path: string): string {
 }
 
 /**
+ * Git Bash mounts the user's temporary directory at /tmp (`usertemp` in
+ * /etc/fstab), so a POSIX path from a Git Bash session resolves there, not to
+ * C:\tmp. Mirror that mount when translating POSIX paths on Windows.
+ */
+function msysUserTempRoot(platform: NodeJS.Platform): string | undefined {
+	if (platform !== "win32") return undefined;
+	const configured = process.env.TMP || process.env.TEMP;
+	if (configured) return win32.resolve(configured);
+	// MSYS falls back to the home directory when no temporary variable is set.
+	return process.platform === "win32" ? win32.resolve(homedir()) : undefined;
+}
+
+/**
  * The single path-input normalizer. On Windows it accepts native, forward-slash,
  * MSYS/Cygwin/WSL, home-relative, and extended-length forms and returns the
  * canonical drive form with on-disk casing. On POSIX it is a no-op for already
@@ -68,7 +81,10 @@ export function normalizePathLexical(
 	else if (windows ? /^~[\\/]/.test(path) : path.startsWith("~/")) path = flavor.join(homedir(), path.slice(2));
 	else if (path.startsWith("file://")) path = fileURLToPath(path);
 	if (!windows) return flavor.resolve(base, path);
-	path = stripExtendedPrefix(path).replace(
+	path = stripExtendedPrefix(path);
+	const tempRoot = msysUserTempRoot(platform);
+	if (tempRoot && (path === "/tmp" || path.startsWith("/tmp/"))) path = win32.join(tempRoot, path.slice("/tmp".length));
+	path = path.replace(
 		/^\/(?:(?:mnt|cygdrive)\/)?([a-zA-Z])(?=\/|$)/,
 		(_match, drive: string) => `${drive.toUpperCase()}:\\`,
 	);

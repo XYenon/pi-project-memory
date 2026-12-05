@@ -256,6 +256,40 @@ test("known non-format failures do not trigger a schema-tool retry", async () =>
 	);
 });
 
+test("selector keeps output room for reasoning tokens on reasoning models", async () => {
+	const requests: any[] = [];
+	for (const reasoning of [true, false]) {
+		const model = {
+			provider: "test",
+			id: "selector",
+			name: "Selector",
+			api: "openai-completions",
+			reasoning,
+			cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
+		} as Model<any>;
+		const ctx = selectorContext(model, (_model, _context, request) => {
+			requests.push(request);
+			return {
+				result: async () => ({
+					role: "assistant",
+					content: [{ type: "text", text: '{"selected_memories":["topic-0.md"]}' }],
+					api: "openai-completions",
+					provider: "test",
+					model: "selector",
+					usage: {},
+					stopReason: "stop",
+					timestamp: 1,
+				}),
+			};
+		});
+		assert.deepEqual(await selectRelevantMemories("query", topics, new Map(), DEFAULT_CONFIG, ctx), ["topic-0.md"]);
+	}
+	// Reasoning tokens share the output budget: a reasoning model needs room for
+	// its reasoning turn, a plain model keeps the configured answer cap.
+	assert.equal(requests[0]!.maxTokens, 8192);
+	assert.equal(requests[1]!.maxTokens, 512);
+});
+
 test("selector warns and returns no selection after its final request fails", async () => {
 	const model = { provider: "test", api: "openai-responses", id: "selector", reasoning: false } as Model<any>;
 	for (const structuredOutput of [true, false]) {
