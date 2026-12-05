@@ -14,6 +14,22 @@ const execFileAsync = promisify(execFile);
 export const VCS_METADATA_DIRECTORIES = [".git", ".hg", ".svn", ".bzr", ".jj", ".sl"] as const;
 const VCS_METADATA_SET = new Set<string>(VCS_METADATA_DIRECTORIES);
 
+/** Accept a portable directory component; invalid config/API input keeps the legacy container. */
+export function normalizeProjectMemoryDirectory(value: unknown): string {
+	if (
+		typeof value !== "string" ||
+		value.length === 0 ||
+		value.length > 255 ||
+		/[^A-Za-z0-9._-]/.test(value) ||
+		value === "." ||
+		value.endsWith(".") ||
+		VCS_METADATA_SET.has(value.toLowerCase()) ||
+		/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(value)
+	)
+		return ".pi";
+	return value;
+}
+
 const WINDOWS_DRIVE = /^[a-zA-Z]:/;
 const WINDOWS_ABSOLUTE_DRIVE = /^[a-zA-Z]:[\\/]/;
 
@@ -280,11 +296,14 @@ async function canonicalNamespacePath(path: string): Promise<string> {
 export async function resolveProjectPaths(
 	cwd: string,
 	autoMemoryDirectory: string | null = null,
+	useProjectMemory: boolean = false,
+	projectMemoryDirectory: string = ".pi",
 ): Promise<ProjectPaths> {
 	const projectRoot = await canonicalProjectRoot(cwd);
 	const projectKey = sanitizeProjectKey(projectRoot);
 	const agentMemoryRoot = join(getAgentDir(), "project-memory");
 	const projectsRoot = join(agentMemoryRoot, "projects");
+
 	const compatibleBaseDir = join(projectsRoot, projectKey);
 	const preHashBaseDir = join(projectsRoot, `${projectKey}-${namespaceHash(projectRoot)}`);
 	// Migrate the short-lived always-hashed layout before reserving the ordinary
@@ -304,7 +323,9 @@ export async function resolveProjectPaths(
 	// atomic marker reservation disambiguates roots whose sanitized keys collide.
 	const namespace = await projectNamespace(agentMemoryRoot, projectKey, projectRoot);
 	const projectBaseDir = join(projectsRoot, namespace);
-	const configured = configuredMemoryDirectory(autoMemoryDirectory);
+	const configured = useProjectMemory
+		? join(projectRoot, normalizeProjectMemoryDirectory(projectMemoryDirectory), "memory")
+		: configuredMemoryDirectory(autoMemoryDirectory);
 	let memoryDir = configured ?? join(projectBaseDir, "memory");
 	if (process.platform === "win32") {
 		await rejectReparseRoot(memoryDir);
