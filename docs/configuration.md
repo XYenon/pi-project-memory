@@ -32,11 +32,7 @@ If the environment variable `PI_CODING_AGENT_DIR` is set, `getAgentDir()` return
   - If `models`, `extraction`, `dream`, or a role config object is not a plain object, that sub-block falls back to its own default values.
   - Each field is validated independently. A field falls back to its built-in default only when it is missing, has the wrong type, has an invalid format, or is outside the allowed integer range. Other valid sibling fields in the same object are not affected. Unknown extra fields are ignored.
 
-Unknown config fields are ignored.
-
 ### 3. Effective scope of config reload (`/memory reload-config`)
-
-`useProjectMemory` and `projectMemoryDirectory` select project-local storage. Both take effect at the next session start, like `autoMemoryDirectory`; changing them does not migrate existing files.
 
 When you run `/memory reload-config`:
 
@@ -104,13 +100,11 @@ The table below lists all fields that `config.json` supports, with their types, 
 
 #### `useProjectMemory` and `projectMemoryDirectory`
 
-- `useProjectMemory` defaults to `false`. When `true`, the default memory directory is `.pi/memory/` under the canonical project root. `projectMemoryDirectory` selects a directory directly under that root. Linked Git worktrees use the main checkout's memory directory.
-- Project-local mode takes precedence over `autoMemoryDirectory`. When local mode is off, `projectMemoryDirectory` has no effect.
+- Set `useProjectMemory` to `true` to store memory in `.pi/memory/` under the project root. `projectMemoryDirectory` selects a directory directly under that root. Linked Git worktrees use the main checkout's memory directory. Project-local storage takes precedence over `autoMemoryDirectory`.
 - The directory name must be 1-255 ASCII letters, digits, dots, underscores, or hyphens. Empty names, `.`/`..`, trailing dots, path separators, VCS metadata names such as `.git`, and Windows reserved device names are rejected. Missing, `null`, and invalid values select `.pi/memory/`.
-- Only Markdown memory moves with the checkout. Dream cadence and locks remain under the agent directory. A new machine or checkout path without existing agent state starts with a fresh Dream schedule.
-- No automatic migration occurs. Changing `projectMemoryDirectory` selects a separate memory root and state. To retain existing memory, arrange any manual move while sessions using either root are stopped; keep a backup.
+- Markdown moves with the checkout. Dream state and locks stay under the agent directory. A new memory path starts with a fresh Dream schedule if it has no agent state. To move memory files between directories, stop the sessions using either directory and back up the files first.
 
-For example, merge these fields into the **user-level** JSON config (not a project-owned config):
+This user-level config uses `<project-root>/.memory/` from the next session.
 
 ```json
 {
@@ -118,8 +112,6 @@ For example, merge these fields into the **user-level** JSON config (not a proje
   "projectMemoryDirectory": ".memory"
 }
 ```
-
-At the next session start, the extension uses `<canonical-project-root>/.memory/`. The config file remains at `<agentDir>/project-memory/config.json`.
 
 ### 2. Model settings (`models`)
 

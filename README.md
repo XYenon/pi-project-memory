@@ -120,8 +120,6 @@ mkdir -p ~/.pi/agent/project-memory
 cp config.example.json ~/.pi/agent/project-memory/config.json
 ```
 
-Unknown config fields are ignored.
-
 The most common settings are listed below:
 
 - `enabled`: The master switch for the extension (default `true`). When it is `false`, the extension is fully disabled. It does not create the memory directory and does not start any background model call.

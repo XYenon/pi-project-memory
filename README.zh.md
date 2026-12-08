@@ -120,8 +120,6 @@ mkdir -p ~/.pi/agent/project-memory
 cp config.example.json ~/.pi/agent/project-memory/config.json
 ```
 
-未知的多余字段会被忽略。
-
 最常用的配置项如下：
 
 - `enabled`：扩展总开关（默认 `true`）。设为 `false` 时完全停用扩展，不创建记忆目录，也不发起任何后台模型调用。

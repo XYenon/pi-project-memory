@@ -107,10 +107,6 @@ interface RuntimeState {
 	appendEntry: ExtensionAPI["appendEntry"];
 	config: ProjectMemoryConfig;
 	getCodemode: () => ChildCodemodeOptions | undefined;
-	/** Directory configuration is pinned for the whole session, including disabled periods. */
-	sessionMemoryDirectory: string | null;
-	sessionUseProjectMemory: boolean;
-	sessionProjectMemoryDirectory: string | null;
 	/** Undefined while the global enabled gate is off. No memory directory is resolved or created in that state. */
 	paths?: ProjectPaths;
 	generation: number;
@@ -194,19 +190,12 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		}
 		const config = await loadConfig();
 		const pinKey = `${ctx.cwd}\0${ctx.sessionManager.getSessionId()}`;
-		const pins = sessionDirectoryPins();
-		const pin = event.reason === "reload" ? pins.get(pinKey) : undefined;
+		const pin = event.reason === "reload" ? directoryPins.get(pinKey) : undefined;
 		if (pin) Object.assign(config, pin);
 		else {
-			pins.set(pinKey, {
-				autoMemoryDirectory: config.autoMemoryDirectory,
-				useProjectMemory: config.useProjectMemory,
-				projectMemoryDirectory: config.projectMemoryDirectory,
-			});
-			if (pins.size > 128) {
-				const first = pins.keys().next().value;
-				if (first) pins.delete(first);
-			}
+			directoryPins.set(pinKey, directorySettings(config));
+			const oldest = directoryPins.keys().next().value;
+			if (directoryPins.size > 128 && oldest !== undefined) directoryPins.delete(oldest);
 		}
 		const paths = config.enabled ? await initializeRuntimePaths(ctx, config) : undefined;
 		const recalled = await restoreRecalledPaths(ctx, paths?.memoryDir);
@@ -217,9 +206,6 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 				const settings = pi.getSettings().codemode;
 				return { mode: settings?.mode ?? "on", inlineBudget: settings?.inlineBudget };
 			},
-			sessionMemoryDirectory: config.autoMemoryDirectory,
-			sessionUseProjectMemory: config.useProjectMemory,
-			sessionProjectMemoryDirectory: config.projectMemoryDirectory,
 			paths,
 			generation: 0,
 			cursorEntryId: undefined,
@@ -725,12 +711,10 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 				return ctx.ui.notify(errorMessage(error), "error");
 			}
 			const deferredDirectoryChange =
-				next.autoMemoryDirectory !== state.sessionMemoryDirectory ||
-				next.useProjectMemory !== state.sessionUseProjectMemory ||
-				next.projectMemoryDirectory !== state.sessionProjectMemoryDirectory;
-			next.useProjectMemory = state.sessionUseProjectMemory;
-			next.projectMemoryDirectory = state.sessionProjectMemoryDirectory;
-			next.autoMemoryDirectory = state.sessionMemoryDirectory;
+				next.autoMemoryDirectory !== previous.autoMemoryDirectory ||
+				next.useProjectMemory !== previous.useProjectMemory ||
+				next.projectMemoryDirectory !== previous.projectMemoryDirectory;
+			Object.assign(next, directorySettings(previous));
 			const enabledPaths = !previous.enabled && next.enabled ? await initializeRuntimePaths(ctx, next) : undefined;
 			cancelRecallPrefetch(state);
 			cancelIdleTimer(state);
@@ -1735,10 +1719,14 @@ async function waitWithTimeout<T>(promise: Promise<T>, ms: number): Promise<T | 
 	}
 }
 
-type DirectoryPin = Pick<ProjectMemoryConfig, "autoMemoryDirectory" | "useProjectMemory" | "projectMemoryDirectory">;
-const DIRECTORY_PINS = Symbol.for("pi-project-memory.sessionDirectoryPins");
-function sessionDirectoryPins(): Map<string, DirectoryPin> {
-	const global = globalThis as typeof globalThis & { [DIRECTORY_PINS]?: Map<string, DirectoryPin> };
-	if (!global[DIRECTORY_PINS]) global[DIRECTORY_PINS] = new Map();
-	return global[DIRECTORY_PINS];
+function directorySettings({ autoMemoryDirectory, useProjectMemory, projectMemoryDirectory }: ProjectMemoryConfig) {
+	return { autoMemoryDirectory, useProjectMemory, projectMemoryDirectory };
 }
+
+// Pi reloads the extension module while keeping the current session.
+const DIRECTORY_PINS = Symbol.for("pi-project-memory.sessionDirectoryPins");
+const processGlobals = globalThis as typeof globalThis & {
+	[DIRECTORY_PINS]?: Map<string, ReturnType<typeof directorySettings>>;
+};
+processGlobals[DIRECTORY_PINS] ??= new Map();
+const directoryPins = processGlobals[DIRECTORY_PINS];

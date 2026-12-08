@@ -21,7 +21,6 @@ export function normalizeProjectMemoryDirectory(value: unknown): string | null {
 		value.length === 0 ||
 		value.length > 255 ||
 		/[^A-Za-z0-9._-]/.test(value) ||
-		value === "." ||
 		value.endsWith(".") ||
 		VCS_METADATA_SET.has(value.toLowerCase()) ||
 		/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(value)
@@ -303,7 +302,6 @@ export async function resolveProjectPaths(
 	const projectKey = sanitizeProjectKey(projectRoot);
 	const agentMemoryRoot = join(getAgentDir(), "project-memory");
 	const projectsRoot = join(agentMemoryRoot, "projects");
-
 	const compatibleBaseDir = join(projectsRoot, projectKey);
 	const preHashBaseDir = join(projectsRoot, `${projectKey}-${namespaceHash(projectRoot)}`);
 	// Migrate the short-lived always-hashed layout before reserving the ordinary

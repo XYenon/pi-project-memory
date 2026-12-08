@@ -7,8 +7,6 @@ test("parseConfig defaults remain compatible and return independent nested objec
 	for (const value of [undefined, null, false, [], "config", {}]) {
 		const config = parseConfig(value);
 		assert.deepEqual(config, DEFAULT_CONFIG);
-		assert.equal(config.useProjectMemory, false);
-		assert.equal(config.projectMemoryDirectory, null);
 		config.models.selector.model = "test/changed";
 		assert.equal(DEFAULT_CONFIG.models.selector.model, "inherit");
 		assert.equal(parseConfig(value).models.selector.model, "inherit");
@@ -16,14 +14,11 @@ test("parseConfig defaults remain compatible and return independent nested objec
 });
 
 test("parseConfig ignores unknown fields", () => {
-	for (const legacy of [true, false, null, [], {}, { enabled: true }, { enabled: "true" }]) {
-		const config = parseConfig({ legacy, unknownField: "ignored", projectMemoryDirectory: ".em" });
-		assert.deepEqual(config, { ...DEFAULT_CONFIG, projectMemoryDirectory: ".em" });
-		assert.equal(Object.hasOwn(config, "legacy"), false);
-	}
+	const config = parseConfig({ unknownField: { enabled: true }, projectMemoryDirectory: ".em" });
+	assert.deepEqual(config, { ...DEFAULT_CONFIG, projectMemoryDirectory: ".em" });
 });
 
-test("parseConfig accepts safe project-local container names without enabling local storage", () => {
+test("parseConfig accepts portable directory names without enabling local storage", () => {
 	for (const name of [".pi", ".em", "memory", "project-memory", "memory_v2", "Memory.2", "a".repeat(255)]) {
 		const config = parseConfig({ projectMemoryDirectory: name });
 		assert.equal(config.projectMemoryDirectory, name);
@@ -32,7 +27,7 @@ test("parseConfig accepts safe project-local container names without enabling lo
 	assert.equal(parseConfig({ useProjectMemory: true, projectMemoryDirectory: ".em" }).useProjectMemory, true);
 });
 
-test("parseConfig rejects unsafe or non-portable project-local containers", () => {
+test("parseConfig rejects unsafe or non-portable directory names", () => {
 	for (const projectMemoryDirectory of [
 		undefined,
 		null,

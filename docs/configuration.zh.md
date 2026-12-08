@@ -32,11 +32,7 @@
   - 如果 `models`、`extraction`、`dream` 或某个角色配置对象不是普通对象，对应子块回退为该子块的默认值。
   - 每个具体字段独立校验：只有当该字段缺失、类型不匹配、格式不合法或超出允许的整数范围时，**该字段自身**才会回退到内置默认值，同一对象内其他合法的兄弟字段不受影响。未知的多余字段会被忽略。
 
-未知的多余配置字段会被忽略。
-
 ### 3. 配置重载（`/memory reload-config`）的生效边界
-
-`useProjectMemory` 与 `projectMemoryDirectory` 选择项目本地存储。两者与 `autoMemoryDirectory` 一样在下次会话启动时生效；修改它们不会迁移已有文件。
 
 运行 `/memory reload-config` 时：
 
@@ -104,13 +100,11 @@
 
 #### `useProjectMemory` 与 `projectMemoryDirectory`
 
-- `useProjectMemory` 默认为 `false`。设为 `true` 时，默认使用规范项目根目录下的 `.pi/memory/`。设置 `projectMemoryDirectory` 可直接指定根目录下的记忆目录。关联的 Git worktree 使用主检出中的记忆目录。
-- 项目本地模式优先于 `autoMemoryDirectory`。本地模式关闭时，`projectMemoryDirectory` 不产生任何影响。
+- 将 `useProjectMemory` 设为 `true` 后，记忆默认保存在项目根目录的 `.pi/memory/`。`projectMemoryDirectory` 可直接指定根目录下的目录。关联的 Git worktree 使用主检出中的记忆目录。项目本地存储优先于 `autoMemoryDirectory`。
 - 目录名只能由 1 到 255 个 ASCII 字母、数字、点、下划线或连字符组成。空名称、`.`、`..`、末尾点号、路径分隔符、VCS 元数据目录名（如 `.git`）和 Windows 保留设备名均无效。未设置、设为 `null` 或值无效时，使用 `.pi/memory/`。
-- 只有 Markdown 记忆随检出目录移动。Dream 调度状态与锁仍保存在 agent 目录下。若新机器或新检出路径没有对应的 agent 状态，Dream 将重新开始调度。
-- 不会自动迁移。修改 `projectMemoryDirectory` 会选择独立的记忆根与状态。如需保留已有记忆，请在使用任一存储根的会话都停止时手动搬移，并保留备份。
+- Markdown 随检出目录移动。Dream 状态与锁留在 agent 目录下。如果新路径没有对应的 agent 状态，Dream 会重新计时。如需手动搬移记忆文件，请先停止使用这两个目录的会话并备份文件。
 
-例如，将以下字段合并进**用户级** JSON 配置（不要写入项目拥有的配置文件）：
+下面的用户级配置会从下次会话起使用 `<项目根目录>/.memory/`。
 
 ```json
 {
@@ -118,8 +112,6 @@
   "projectMemoryDirectory": ".memory"
 }
 ```
-
-下次会话启动时，扩展会使用 `<canonical-project-root>/.memory/`。配置文件仍位于 `<agentDir>/project-memory/config.json`。
 
 ### 2. 模型配置（`models`）
 
