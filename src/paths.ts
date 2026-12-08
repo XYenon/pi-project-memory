@@ -56,19 +56,6 @@ function canonicalWindowsPath(path: string): string {
 }
 
 /**
- * Git Bash mounts the user's temporary directory at /tmp (`usertemp` in
- * /etc/fstab), so a POSIX path from a Git Bash session resolves there, not to
- * C:\tmp. Mirror that mount when translating POSIX paths on Windows.
- */
-function msysUserTempRoot(platform: NodeJS.Platform): string | undefined {
-	if (platform !== "win32") return undefined;
-	const configured = process.env.TMP || process.env.TEMP;
-	if (configured) return win32.resolve(configured);
-	// MSYS falls back to the home directory when no temporary variable is set.
-	return process.platform === "win32" ? win32.resolve(homedir()) : undefined;
-}
-
-/**
  * The single path-input normalizer. On Windows it accepts native, forward-slash,
  * MSYS/Cygwin/WSL, home-relative, and extended-length forms and returns the
  * canonical drive form with on-disk casing. On POSIX it is a no-op for already
@@ -97,8 +84,18 @@ export function normalizePathLexical(
 	else if (path.startsWith("file://")) path = fileURLToPath(path);
 	if (!windows) return flavor.resolve(base, path);
 	path = stripExtendedPrefix(path);
-	const tempRoot = msysUserTempRoot(platform);
-	if (tempRoot && (path === "/tmp" || path.startsWith("/tmp/"))) path = win32.join(tempRoot, path.slice("/tmp".length));
+	if (path.startsWith("/") && !path.startsWith("//")) {
+		// Git Bash resolves dot segments before looking up the /tmp usertemp mount.
+		const posixPath = posix.normalize(path);
+		const tempMount = /^\/tmp(?:\/|$)/;
+		if (tempMount.test(posixPath)) {
+			// On Windows the mount falls back to the user profile when TMP and TEMP are unset.
+			const tempRoot = process.env.TMP || process.env.TEMP || (process.platform === "win32" ? homedir() : undefined);
+			if (tempRoot !== undefined) path = win32.join(win32.resolve(tempRoot), posixPath.slice("/tmp".length));
+		} else if (tempMount.test(path)) {
+			path = posixPath;
+		}
+	}
 	path = path.replace(
 		/^\/(?:(?:mnt|cygdrive)\/)?([a-zA-Z])(?=\/|$)/,
 		(_match, drive: string) => `${drive.toUpperCase()}:\\`,
