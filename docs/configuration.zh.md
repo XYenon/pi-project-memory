@@ -54,7 +54,7 @@
 | `enabled`                          | `boolean`             | `true`      | `true` 或 `false`（非布尔值回退为 `true`）                                                         | 无                      | 扩展全局总开关；关闭时不解析或创建目录，不运行任何自动任务。                 |
 | `autoMemoryDirectory`              | `string \| null`      | `null`      | `null`，或合法的绝对路径 / `~/` 开头路径（空白字符串或非法路径回退默认）                           | 无                      | 覆盖项目默认的 `memory/` 存储目录（仅下次会话启动生效）。                    |
 | `useProjectMemory`                 | `boolean`             | `false`     | `true` 或 `false`                                                                                  | 无                      | 将记忆存储在规范项目根目录下；优先于 `autoMemoryDirectory`。仅下次会话生效。 |
-| `projectMemoryDirectory`           | `string`              | `".pi"`     | 单个可移植目录名（非法值回退到 `.pi`）                                                             | 无                      | `memory/` 的项目本地容器，如 `.memory`。仅下次会话生效。                     |
+| `projectMemoryDirectory`           | `string \| null`      | `null`      | 单个可移植目录名或 `null`                                                                          | 无                      | 项目根目录下的记忆目录，默认 `.pi/memory/`。仅下次会话生效。                 |
 | `models.selector.model`            | `string`              | `"inherit"` | `"inherit"`，或以第一个 `/` 分隔 `provider` 与非空 `model-id` 的字符串（`model-id` 可含 `/`）      | 无                      | Selector（相关记忆挑选）使用的模型。                                         |
 | `models.selector.thinkingLevel`    | `string`              | `"off"`     | `"inherit"` \| `"off"` \| `"minimal"` \| `"low"` \| `"medium"` \| `"high"` \| `"xhigh"` \| `"max"` | 无                      | Selector 的思考预算档位（会自动夹紧到模型支持的最接近档位）。                |
 | `models.selector.maxTokens`        | `"inherit" \| number` | `512`       | `"inherit"` 或 不小于 `64` 的安全整数                                                              | 输出 token              | Selector 单次调用的最大输出 token 数。                                       |
@@ -104,9 +104,9 @@
 
 #### `useProjectMemory` 与 `projectMemoryDirectory`
 
-- `useProjectMemory` 默认为 `false`。设为 `true` 时，规范项目根目录下使用 `<projectMemoryDirectory>/memory/`。默认容器为 `.pi`。主检出与关联的 Git worktree 均使用主检出中的容器。
+- `useProjectMemory` 默认为 `false`。设为 `true` 时，默认使用规范项目根目录下的 `.pi/memory/`。设置 `projectMemoryDirectory` 可直接指定根目录下的记忆目录。关联的 Git worktree 使用主检出中的记忆目录。
 - 项目本地模式优先于 `autoMemoryDirectory`。本地模式关闭时，`projectMemoryDirectory` 不产生任何影响。
-- 容器名只能是 1-255 个 ASCII 字母、数字、点、下划线或连字符。空名称、`.`/`..`、末尾点号、含路径分隔符、VCS 元数据目录名（如 `.git`）以及 Windows 保留设备名都会被拒绝。非法值在配置解析与路径解析两个阶段均回退到 `.pi`。
+- 目录名只能由 1 到 255 个 ASCII 字母、数字、点、下划线或连字符组成。空名称、`.`、`..`、末尾点号、路径分隔符、VCS 元数据目录名（如 `.git`）和 Windows 保留设备名均无效。未设置、设为 `null` 或值无效时，使用 `.pi/memory/`。
 - 只有 Markdown 记忆随检出目录移动。Dream 调度状态与锁仍保存在 agent 目录下。若新机器或新检出路径没有对应的 agent 状态，Dream 将重新开始调度。
 - 不会自动迁移。修改 `projectMemoryDirectory` 会选择独立的记忆根与状态。如需保留已有记忆，请在使用任一存储根的会话都停止时手动搬移，并保留备份。
 
@@ -119,7 +119,7 @@
 }
 ```
 
-下次会话启动时即使用 `<canonical-project-root>/.memory/memory/`。配置文件本身仍位于 `<agentDir>/project-memory/config.json`。
+下次会话启动时，扩展会使用 `<canonical-project-root>/.memory/`。配置文件仍位于 `<agentDir>/project-memory/config.json`。
 
 ### 2. 模型配置（`models`）
 
@@ -179,7 +179,7 @@
   "enabled": true,
   "autoMemoryDirectory": null,
   "useProjectMemory": false,
-  "projectMemoryDirectory": ".pi",
+  "projectMemoryDirectory": null,
   "models": {
     "selector": {
       "model": "inherit",
@@ -327,8 +327,8 @@
   - `paths.memoryDir` 为 `projects/<namespace>/memory`。
   - `paths.stateFile` 为 `projects/<namespace>/state.json`。
 - **项目本地模式（`useProjectMemory: true`）**：
-  - `paths.memoryDir` 为 `<projectRoot>/<projectMemoryDirectory>/memory`。
-  - 该模式优先于 `autoMemoryDirectory`；默认容器为 `.pi`。
+  - `paths.memoryDir` 为 `<projectRoot>/<projectMemoryDirectory>`，默认为 `<projectRoot>/.pi/memory`。
+  - 该模式优先于 `autoMemoryDirectory`。
   - 状态和锁使用与下文自定义目录模式相同的 agent 目录布局。
 - **自定义目录模式（`useProjectMemory: false` 且 `autoMemoryDirectory` 为合法路径）**：
   - `paths.memoryDir` 为展开并规范化后的自定义路径。

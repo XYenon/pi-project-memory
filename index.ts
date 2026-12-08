@@ -110,7 +110,7 @@ interface RuntimeState {
 	/** Directory configuration is pinned for the whole session, including disabled periods. */
 	sessionMemoryDirectory: string | null;
 	sessionUseProjectMemory: boolean;
-	sessionProjectMemoryDirectory: string;
+	sessionProjectMemoryDirectory: string | null;
 	/** Undefined while the global enabled gate is off. No memory directory is resolved or created in that state. */
 	paths?: ProjectPaths;
 	generation: number;

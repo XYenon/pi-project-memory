@@ -14,8 +14,8 @@ const execFileAsync = promisify(execFile);
 export const VCS_METADATA_DIRECTORIES = [".git", ".hg", ".svn", ".bzr", ".jj", ".sl"] as const;
 const VCS_METADATA_SET = new Set<string>(VCS_METADATA_DIRECTORIES);
 
-/** Accept a portable directory component; invalid config/API input keeps the legacy container. */
-export function normalizeProjectMemoryDirectory(value: unknown): string {
+/** Accept a portable directory component. Null selects the default project-local path. */
+export function normalizeProjectMemoryDirectory(value: unknown): string | null {
 	if (
 		typeof value !== "string" ||
 		value.length === 0 ||
@@ -26,7 +26,7 @@ export function normalizeProjectMemoryDirectory(value: unknown): string {
 		VCS_METADATA_SET.has(value.toLowerCase()) ||
 		/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(value)
 	)
-		return ".pi";
+		return null;
 	return value;
 }
 
@@ -297,7 +297,7 @@ export async function resolveProjectPaths(
 	cwd: string,
 	autoMemoryDirectory: string | null = null,
 	useProjectMemory: boolean = false,
-	projectMemoryDirectory: string = ".pi",
+	projectMemoryDirectory: string | null = null,
 ): Promise<ProjectPaths> {
 	const projectRoot = await canonicalProjectRoot(cwd);
 	const projectKey = sanitizeProjectKey(projectRoot);
@@ -324,7 +324,7 @@ export async function resolveProjectPaths(
 	const namespace = await projectNamespace(agentMemoryRoot, projectKey, projectRoot);
 	const projectBaseDir = join(projectsRoot, namespace);
 	const configured = useProjectMemory
-		? join(projectRoot, normalizeProjectMemoryDirectory(projectMemoryDirectory), "memory")
+		? join(projectRoot, normalizeProjectMemoryDirectory(projectMemoryDirectory) ?? join(".pi", "memory"))
 		: configuredMemoryDirectory(autoMemoryDirectory);
 	let memoryDir = configured ?? join(projectBaseDir, "memory");
 	if (process.platform === "win32") {

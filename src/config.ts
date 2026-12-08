@@ -8,7 +8,7 @@ export const DEFAULT_CONFIG: ProjectMemoryConfig = {
 	enabled: true,
 	autoMemoryDirectory: null,
 	useProjectMemory: false,
-	projectMemoryDirectory: ".pi",
+	projectMemoryDirectory: null,
 	shellPath: null,
 	models: {
 		selector: { model: "inherit", thinkingLevel: "off", maxTokens: 512, structuredOutput: true },

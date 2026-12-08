@@ -71,7 +71,7 @@ test("local storage defaults to .pi and takes precedence over absolute overrides
 	await initializeProjectPaths(paths);
 	await assert.rejects(stat(join(projectRoot, ".pi", "memory-state")), { code: "ENOENT" });
 	assert.equal(paths.stateFile, join(paths.baseDir, "state.json"));
-	assert.deepEqual(await resolveProjectPaths(root, null, true, ".pi"), paths);
+	assert.deepEqual(await resolveProjectPaths(root, null, true, null), paths);
 });
 
 test("custom local containers select both roots without migrating existing memory or state", async (t) => {
@@ -83,7 +83,7 @@ test("custom local containers select both roots without migrating existing memor
 	const custom = await resolveProjectPaths(root, join(root, "ignored-override"), true, ".em");
 	assert.equal(custom.projectRoot, defaults.projectRoot);
 	assert.equal(custom.projectKey, defaults.projectKey);
-	assert.equal(custom.memoryDir, join(defaults.projectRoot, ".em", "memory"));
+	assert.equal(custom.memoryDir, join(defaults.projectRoot, ".em"));
 	assert.deepEqual(await resolveProjectPaths(root, custom.memoryDir), custom);
 	assert.equal(custom.stateFile, join(custom.baseDir, "state.json"));
 	assert.notEqual(custom.locksDir, defaults.locksDir);
@@ -100,7 +100,7 @@ test("custom local containers select both roots without migrating existing memor
 	assert.deepEqual(await resolveProjectPaths(root, null, true), defaults);
 });
 
-test("a moved checkout retains Markdown but starts fresh Dream state despite a legacy marker", async (t) => {
+test("a moved checkout retains Markdown and starts fresh Dream state", async (t) => {
 	const root = await createTempDirectory(t, "pi-memory-local-move-");
 	const original = join(root, "original");
 	const relocated = join(root, "relocated");
@@ -109,18 +109,11 @@ test("a moved checkout retains Markdown but starts fresh Dream state despite a l
 	await initializeProjectPaths(paths);
 	await writeFile(join(paths.memoryDir, "fact.md"), "portable memory\n");
 	assert.equal(await compareAndSwapLastDreamAt(paths, 0, 123), true);
-	const legacy = join(paths.projectRoot, ".em", "memory-state");
-	await mkdir(legacy, { recursive: true });
-	await writeFile(join(legacy, ".project-root"), `${paths.projectRoot}\n`);
 	await rename(original, relocated);
 
 	const moved = await resolveProjectPaths(relocated, null, true, ".em");
 	await initializeProjectPaths(moved);
 	assert.equal(await readFile(join(moved.memoryDir, "fact.md"), "utf8"), "portable memory\n");
-	assert.equal(
-		await readFile(join(moved.projectRoot, ".em", "memory-state", ".project-root"), "utf8"),
-		`${paths.projectRoot}\n`,
-	);
 	assert.equal((await readState(moved)).lastDreamAt, 0);
 	assert.notEqual(moved.dreamStateFile, paths.dreamStateFile);
 	assert.notEqual(moved.locksDir, paths.locksDir);
@@ -190,9 +183,9 @@ test("exported path API independently validates the local container", async (t) 
 	];
 	for (const name of invalid)
 		assert.deepEqual(await resolveProjectPaths(root, null, true, name as string), defaults, String(name));
-	for (const name of [".em", "memory", "project-memory", "memory_v2", "Memory.2"]) {
+	for (const name of [".pi", ".em", "memory", "project-memory", "memory_v2", "Memory.2"]) {
 		const paths = await resolveProjectPaths(root, null, true, name);
-		assert.equal(paths.memoryDir, join(defaults.projectRoot, name, "memory"));
+		assert.equal(paths.memoryDir, join(defaults.projectRoot, name));
 		assert.deepEqual(await resolveProjectPaths(root, paths.memoryDir), paths);
 	}
 });
@@ -357,7 +350,7 @@ test("linked worktrees use the common checkout as the Claude-compatible root", a
 		const mainLocal = await resolveProjectPaths(main, null, true, container);
 		const linkedLocal = await resolveProjectPaths(linked, join(root, "ignored"), true, container);
 		assert.deepEqual(linkedLocal, mainLocal);
-		assert.equal(mainLocal.memoryDir, join(await realpath(main), container ?? ".pi", "memory"));
+		assert.equal(mainLocal.memoryDir, join(await realpath(main), container ?? join(".pi", "memory")));
 		assert.deepEqual(await resolveProjectPaths(main, mainLocal.memoryDir), mainLocal);
 	}
 });

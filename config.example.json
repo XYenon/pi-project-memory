@@ -2,7 +2,7 @@
   "enabled": true,
   "autoMemoryDirectory": null,
   "useProjectMemory": false,
-  "projectMemoryDirectory": ".pi",
+  "projectMemoryDirectory": null,
   "shellPath": null,
   "models": {
     "selector": {

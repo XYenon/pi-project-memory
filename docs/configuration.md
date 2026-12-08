@@ -54,7 +54,7 @@ The table below lists all fields that `config.json` supports, with their types, 
 | `enabled`                          | `boolean`             | `true`      | `true` or `false` (non-boolean values fall back to `true`)                                                                  | None                                        | Global switch for the extension. When it is off, directories are not parsed or created, and no automatic task runs.               |
 | `autoMemoryDirectory`              | `string \| null`      | `null`      | `null`, or a valid absolute path or a path that starts with `~/` (blank strings and invalid paths fall back to the default) | None                                        | Overrides the default `memory/` storage directory of the project. Takes effect only at the next session start.                    |
 | `useProjectMemory`                 | `boolean`             | `false`     | `true` or `false`                                                                                                           | None                                        | Store memory under the canonical project root; overrides `autoMemoryDirectory`. Next session only.                                |
-| `projectMemoryDirectory`           | `string`              | `".pi"`     | One portable directory component; invalid values fall back to `.pi`                                                         | None                                        | Project-local container for `memory/`, e.g. `.memory`. Next session only.                                                         |
+| `projectMemoryDirectory`           | `string \| null`      | `null`      | One portable directory name or `null`                                                                                       | None                                        | Memory directory directly under the project root. Defaults to `.pi/memory/`. Next session only.                                   |
 | `models.selector.model`            | `string`              | `"inherit"` | `"inherit"`, or a string whose first `/` separates `provider` from a non-empty `model-id` (`model-id` may contain `/`)      | None                                        | Model used by the selector, which picks relevant memories.                                                                        |
 | `models.selector.thinkingLevel`    | `string`              | `"off"`     | `"inherit"` \| `"off"` \| `"minimal"` \| `"low"` \| `"medium"` \| `"high"` \| `"xhigh"` \| `"max"`                          | None                                        | Thinking budget level for the selector, clamped to the model's supported levels.                                                  |
 | `models.selector.maxTokens`        | `"inherit" \| number` | `512`       | `"inherit"`, or A safe integer at least `64`                                                                                | Output tokens                               | Maximum number of output tokens for one selector call.                                                                            |
@@ -104,9 +104,9 @@ The table below lists all fields that `config.json` supports, with their types, 
 
 #### `useProjectMemory` and `projectMemoryDirectory`
 
-- `useProjectMemory` defaults to `false`. When `true`, the canonical project root contains `<projectMemoryDirectory>/memory/`. The default container is `.pi`. Both the main checkout and linked Git worktrees use the main checkout's container.
+- `useProjectMemory` defaults to `false`. When `true`, the default memory directory is `.pi/memory/` under the canonical project root. `projectMemoryDirectory` selects a directory directly under that root. Linked Git worktrees use the main checkout's memory directory.
 - Project-local mode takes precedence over `autoMemoryDirectory`. When local mode is off, `projectMemoryDirectory` has no effect.
-- The container must be 1-255 ASCII letters, digits, dots, underscores, or hyphens. Empty names, `.`/`..`, trailing dots, paths/separators, VCS metadata names such as `.git`, and Windows reserved device names are rejected. Invalid values fall back to `.pi` at both configuration parsing and path resolution.
+- The directory name must be 1-255 ASCII letters, digits, dots, underscores, or hyphens. Empty names, `.`/`..`, trailing dots, path separators, VCS metadata names such as `.git`, and Windows reserved device names are rejected. Missing, `null`, and invalid values select `.pi/memory/`.
 - Only Markdown memory moves with the checkout. Dream cadence and locks remain under the agent directory. A new machine or checkout path without existing agent state starts with a fresh Dream schedule.
 - No automatic migration occurs. Changing `projectMemoryDirectory` selects a separate memory root and state. To retain existing memory, arrange any manual move while sessions using either root are stopped; keep a backup.
 
@@ -119,7 +119,7 @@ For example, merge these fields into the **user-level** JSON config (not a proje
 }
 ```
 
-This uses `<canonical-project-root>/.memory/memory/` at the next session start. The config file itself remains at `<agentDir>/project-memory/config.json`.
+At the next session start, the extension uses `<canonical-project-root>/.memory/`. The config file remains at `<agentDir>/project-memory/config.json`.
 
 ### 2. Model settings (`models`)
 
@@ -179,7 +179,7 @@ When the model that the extractor or dream actually resolves to has the same `pr
   "enabled": true,
   "autoMemoryDirectory": null,
   "useProjectMemory": false,
-  "projectMemoryDirectory": ".pi",
+  "projectMemoryDirectory": null,
   "models": {
     "selector": {
       "model": "inherit",
@@ -327,8 +327,8 @@ The extension manages the **project namespace** and the actual **memory root** s
   - `paths.memoryDir` is `projects/<namespace>/memory`.
   - `paths.stateFile` is `projects/<namespace>/state.json`.
 - **Project-local mode (`useProjectMemory: true`)**:
-  - `paths.memoryDir` is `<projectRoot>/<projectMemoryDirectory>/memory`.
-  - This mode takes precedence over `autoMemoryDirectory`; its default container is `.pi`.
+  - `paths.memoryDir` is `<projectRoot>/<projectMemoryDirectory>` when set and `<projectRoot>/.pi/memory` by default.
+  - This mode takes precedence over `autoMemoryDirectory`.
   - State and locks use the same agent-directory layout as custom directory mode below.
 - **Custom directory mode (`useProjectMemory: false` and `autoMemoryDirectory` is a valid path)**:
   - `paths.memoryDir` is the expanded and normalized custom path.

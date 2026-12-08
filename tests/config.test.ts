@@ -8,7 +8,7 @@ test("parseConfig defaults remain compatible and return independent nested objec
 		const config = parseConfig(value);
 		assert.deepEqual(config, DEFAULT_CONFIG);
 		assert.equal(config.useProjectMemory, false);
-		assert.equal(config.projectMemoryDirectory, ".pi");
+		assert.equal(config.projectMemoryDirectory, null);
 		config.models.selector.model = "test/changed";
 		assert.equal(DEFAULT_CONFIG.models.selector.model, "inherit");
 		assert.equal(parseConfig(value).models.selector.model, "inherit");
@@ -94,7 +94,7 @@ test("parseConfig rejects unsafe or non-portable project-local containers", () =
 		"\uFF0Egit",
 		"a".repeat(256),
 	]) {
-		assert.equal(parseConfig({ projectMemoryDirectory }).projectMemoryDirectory, ".pi", String(projectMemoryDirectory));
+		assert.equal(parseConfig({ projectMemoryDirectory }).projectMemoryDirectory, null, String(projectMemoryDirectory));
 	}
 });
 

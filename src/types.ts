@@ -19,10 +19,10 @@ export interface ProjectMemoryConfig {
 	autoMemoryDirectory: string | null;
 	/** Explicit Git Bash path. Invalid values disable background bash instead of falling through. */
 	shellPath: string | null;
-	/** Opt-in project-local Markdown memory storage at <root>/<projectMemoryDirectory>/memory. */
+	/** Opt-in project-local Markdown memory storage. */
 	useProjectMemory: boolean;
-	/** User-global safe single directory component for local memory; defaults to .pi. */
-	projectMemoryDirectory: string;
+	/** Project-local memory directory name. Null selects .pi/memory. */
+	projectMemoryDirectory: string | null;
 	models: {
 		selector: SelectorModelConfig;
 		extractor: RoleModelConfig;

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -11,7 +11,7 @@ import { runChildAgent } from "../src/models.ts";
 import { resolveProjectPaths } from "../src/paths.ts";
 import { mainMemoryPrompt } from "../src/prompts.ts";
 
-async function harness(t: TestContext) {
+async function harness(t: TestContext, projectMemoryDirectory: string | null = null) {
 	const root = await mkdtemp(join(tmpdir(), "pi-storage-integration-"));
 	const agent = join(root, "agent");
 	const cwd = join(root, "project");
@@ -26,6 +26,7 @@ async function harness(t: TestContext) {
 	});
 	const config = structuredClone(DEFAULT_CONFIG);
 	config.useProjectMemory = true;
+	config.projectMemoryDirectory = projectMemoryDirectory;
 	config.extraction.idleFlushSeconds = 0;
 	config.dream.enabled = true;
 	config.extraction.maxTurns = 4;
@@ -46,7 +47,7 @@ async function harness(t: TestContext) {
 		modelRegistry: { streamSimple: faux.streamSimple },
 		isIdle: () => true,
 		isProjectTrusted: () => true,
-		getSystemPrompt: () => mainMemoryPrompt(join(cwd, ".pi", "memory")),
+		getSystemPrompt: () => mainMemoryPrompt(join(cwd, projectMemoryDirectory ?? join(".pi", "memory"))),
 		ui: { notify: (text: string) => notices.push(text) },
 		sessionManager: {
 			getBranch: () => [],
@@ -74,7 +75,7 @@ async function harness(t: TestContext) {
 	};
 	extension(api);
 	await emit("session_start");
-	const paths = await resolveProjectPaths(cwd, null, true);
+	const paths = await resolveProjectPaths(cwd, null, true, projectMemoryDirectory);
 	const command = (args: string) => commands.get("memory").handler(args, ctx);
 	const run = (role: "extractor" | "dream", extra: Partial<Parameters<typeof runChildAgent>[0]> = {}) =>
 		runChildAgent({
@@ -119,19 +120,20 @@ test("directory configuration remains pinned through disable/re-enable and runti
 	await h.emit("session_start", { reason: "reload" });
 	const event = { messageType: "custom", systemPromptOptions: { sections: {} as Record<string, string> } };
 	await h.emit("before_agent_start", event);
-	// The prompt should show the pinned project-memory directory (.pi) not the new .em
-	assert.match(event.systemPromptOptions.sections.auto_memory!, /\.pi\/memory/);
-	assert.doesNotMatch(event.systemPromptOptions.sections.auto_memory!, /\.em\/memory/);
+	const prompt = event.systemPromptOptions.sections.auto_memory!;
+	assert.ok(prompt.includes(`\`${h.paths.memoryDir}\``));
 });
 
-test("default mode retains native writes, touchedPaths, parent file access and plain prompt", async (t) => {
-	const h = await harness(t);
+test("project-local mode retains native writes, touchedPaths, parent file access and plain prompt", async (t) => {
+	const h = await harness(t, ".memory");
+	const memoryDir = join(await realpath(h.cwd), ".memory");
 	h.faux.setResponses([
 		fauxAssistantMessage(fauxToolCall("write", { path: join(h.paths.memoryDir, "direct.md"), content: "direct\n" })),
 		fauxAssistantMessage("done"),
 	]);
 	const result = await h.run("extractor");
 	assert.deepEqual(result.touchedPaths, ["direct.md"]);
+	assert.equal(await readFile(join(memoryDir, "direct.md"), "utf8"), "direct\n");
 	for (const toolName of ["read", "write", "edit"]) {
 		assert.equal(
 			await h.emit("tool_call", { toolName, input: { path: join(h.paths.memoryDir, "direct.md") } }),
@@ -140,6 +142,7 @@ test("default mode retains native writes, touchedPaths, parent file access and p
 	}
 	const event = { messageType: "custom", systemPromptOptions: { sections: {} as Record<string, string> } };
 	await h.emit("before_agent_start", event);
+	assert.ok(event.systemPromptOptions.sections.auto_memory!.includes(`\`${memoryDir}\``));
 	assert.match(event.systemPromptOptions.sections.auto_memory!, /write to it directly/);
 	assert.doesNotMatch(event.systemPromptOptions.sections.auto_memory!, /read-only to this agent/);
 });
