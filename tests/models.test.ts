@@ -256,9 +256,14 @@ test("known non-format failures do not trigger a schema-tool retry", async () =>
 	);
 });
 
-test("selector keeps output room for reasoning tokens on reasoning models", async () => {
-	const requests: any[] = [];
-	for (const reasoning of [true, false]) {
+test("selector forwards its token budget without overriding explicit caps", async () => {
+	const requests: Array<{ maxTokens?: number }> = [];
+	for (const [reasoning, maxTokens] of [
+		[true, DEFAULT_CONFIG.models.selector.maxTokens],
+		[false, DEFAULT_CONFIG.models.selector.maxTokens],
+		[true, 256],
+		[true, "inherit"],
+	] as const) {
 		const model = {
 			provider: "test",
 			id: "selector",
@@ -282,12 +287,15 @@ test("selector keeps output room for reasoning tokens on reasoning models", asyn
 				}),
 			};
 		});
-		assert.deepEqual(await selectRelevantMemories("query", topics, new Map(), DEFAULT_CONFIG, ctx), ["topic-0.md"]);
+		const config = structuredClone(DEFAULT_CONFIG);
+		config.models.selector.maxTokens = maxTokens;
+		assert.deepEqual(await selectRelevantMemories("query", topics, new Map(), config, ctx), ["topic-0.md"]);
 	}
-	// Reasoning tokens share the output budget: a reasoning model needs room for
-	// its reasoning turn, a plain model keeps the configured answer cap.
-	assert.equal(requests[0]!.maxTokens, 8192);
-	assert.equal(requests[1]!.maxTokens, 512);
+	assert.deepEqual(
+		requests.map((request) => request.maxTokens),
+		[8192, 8192, 256, undefined],
+	);
+	assert.equal(Object.hasOwn(requests[3]!, "maxTokens"), false);
 });
 
 test("selector warns and returns no selection after its final request fails", async () => {

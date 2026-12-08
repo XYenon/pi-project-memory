@@ -79,22 +79,6 @@ export function supportsSelectorOutputSchema(model: Model<Api>): boolean {
 	return NATIVE_STRUCTURED_OUTPUT_APIS.has(model.api);
 }
 
-// Reasoning tokens are billed against the same output budget as the answer, so a
-// cap that only fits the answer truncates the reasoning phase before the model
-// answers ("Memory selector stopped with length"). Leave room for a reasoning turn;
-// the cap is a ceiling, not a target, so the extra room costs nothing.
-const REASONING_OUTPUT_FLOOR = 8192;
-
-function selectorMaxTokens(
-	roleConfig: ProjectMemoryConfig["models"]["selector"],
-	model: Model<Api>,
-): number | undefined {
-	if (roleConfig.maxTokens === "inherit") return undefined;
-	if (!model.reasoning) return roleConfig.maxTokens;
-	const ceiling = model.maxTokens > 0 ? model.maxTokens : Number.POSITIVE_INFINITY;
-	return Math.min(ceiling, Math.max(roleConfig.maxTokens, REASONING_OUTPUT_FLOOR));
-}
-
 export interface SelectorHistoryEntry {
 	query: string;
 	answer: string;
@@ -340,9 +324,8 @@ async function requestSelector(options: {
 		...(toolMode ? { tools: [selectorTool()] } : {}),
 	};
 	const reasoningLevel = reasoning(thinkingLevel);
-	const maxTokens = selectorMaxTokens(roleConfig, model);
 	const stream = ctx.modelRegistry.streamSimple(model, context, {
-		...(maxTokens === undefined ? {} : { maxTokens }),
+		...(roleConfig.maxTokens === "inherit" ? {} : { maxTokens: roleConfig.maxTokens }),
 		cacheRetention: "short",
 		sessionId: `${ctx.sessionManager.getSessionId()}/selector`,
 		...(reasoningLevel ? { reasoning: reasoningLevel } : {}),
