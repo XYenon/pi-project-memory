@@ -107,8 +107,6 @@ interface RuntimeState {
 	appendEntry: ExtensionAPI["appendEntry"];
 	config: ProjectMemoryConfig;
 	getCodemode: () => ChildCodemodeOptions | undefined;
-	/** Directory configuration is pinned for the whole session, including disabled periods. */
-	sessionMemoryDirectory: string | null;
 	/** Undefined while the global enabled gate is off. No memory directory is resolved or created in that state. */
 	paths?: ProjectPaths;
 	generation: number;
@@ -181,7 +179,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		return renderMemoryMessage(message, { ...options, outputPad: pi.getSettings().outputPad ?? 1 }, theme);
 	});
 
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", async (event, ctx) => {
 		runtime?.maintenanceStatus?.dispose();
 		runtime?.prefetch?.controller.abort();
 		blockedByTrust = !ctx.isProjectTrusted();
@@ -191,6 +189,14 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 			return;
 		}
 		const config = await loadConfig();
+		const pinKey = `${ctx.cwd}\0${ctx.sessionManager.getSessionId()}`;
+		const pin = event.reason === "reload" ? directoryPins.get(pinKey) : undefined;
+		if (pin) Object.assign(config, pin);
+		else {
+			directoryPins.set(pinKey, directorySettings(config));
+			const oldest = directoryPins.keys().next().value;
+			if (directoryPins.size > 128 && oldest !== undefined) directoryPins.delete(oldest);
+		}
 		const paths = config.enabled ? await initializeRuntimePaths(ctx, config) : undefined;
 		const recalled = await restoreRecalledPaths(ctx, paths?.memoryDir);
 		runtime = {
@@ -200,7 +206,6 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 				const settings = pi.getSettings().codemode;
 				return { mode: settings?.mode ?? "on", inlineBudget: settings?.inlineBudget };
 			},
-			sessionMemoryDirectory: config.autoMemoryDirectory,
 			paths,
 			generation: 0,
 			cursorEntryId: undefined,
@@ -705,8 +710,11 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 			} catch (error) {
 				return ctx.ui.notify(errorMessage(error), "error");
 			}
-			const deferredDirectoryChange = next.autoMemoryDirectory !== state.sessionMemoryDirectory;
-			next.autoMemoryDirectory = state.sessionMemoryDirectory;
+			const deferredDirectoryChange =
+				next.autoMemoryDirectory !== previous.autoMemoryDirectory ||
+				next.useProjectMemory !== previous.useProjectMemory ||
+				next.projectMemoryDirectory !== previous.projectMemoryDirectory;
+			Object.assign(next, directorySettings(previous));
 			const enabledPaths = !previous.enabled && next.enabled ? await initializeRuntimePaths(ctx, next) : undefined;
 			cancelRecallPrefetch(state);
 			cancelIdleTimer(state);
@@ -734,7 +742,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 				scheduleIdle(ctx, state);
 			updateMaintenanceStatus(ctx, state);
 			return ctx.ui.notify(
-				`Reloaded ${configPath()}${deferredDirectoryChange ? "; autoMemoryDirectory changes apply after the next session start" : ""}`,
+				`Reloaded ${configPath()}${deferredDirectoryChange ? "; autoMemoryDirectory/useProjectMemory/projectMemoryDirectory changes apply after the next session start" : ""}`,
 				"info",
 			);
 		}
@@ -875,7 +883,12 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 }
 
 async function initializeRuntimePaths(ctx: ExtensionContext, config: ProjectMemoryConfig): Promise<ProjectPaths> {
-	const paths = await resolveProjectPaths(ctx.cwd, config.autoMemoryDirectory);
+	const paths = await resolveProjectPaths(
+		ctx.cwd,
+		config.autoMemoryDirectory,
+		config.useProjectMemory,
+		config.projectMemoryDirectory,
+	);
 	await initializeProjectPaths(paths);
 	return paths;
 }
@@ -1705,3 +1718,15 @@ async function waitWithTimeout<T>(promise: Promise<T>, ms: number): Promise<T | 
 		clearTimeout(timer);
 	}
 }
+
+function directorySettings({ autoMemoryDirectory, useProjectMemory, projectMemoryDirectory }: ProjectMemoryConfig) {
+	return { autoMemoryDirectory, useProjectMemory, projectMemoryDirectory };
+}
+
+// Pi reloads the extension module while keeping the current session.
+const DIRECTORY_PINS = Symbol.for("pi-project-memory.sessionDirectoryPins");
+const processGlobals = globalThis as typeof globalThis & {
+	[DIRECTORY_PINS]?: Map<string, ReturnType<typeof directorySettings>>;
+};
+processGlobals[DIRECTORY_PINS] ??= new Map();
+const directoryPins = processGlobals[DIRECTORY_PINS];

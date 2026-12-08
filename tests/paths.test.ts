@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import {
+	chmod,
+	mkdir,
+	mkdtemp,
+	readdir,
+	readFile,
+	realpath,
+	rename,
+	rm,
+	stat,
+	symlink,
+	writeFile,
+} from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import test, { after, before } from "node:test";
@@ -15,6 +27,7 @@ import {
 	resolveProjectPaths,
 	sanitizeProjectKey,
 } from "../src/paths.ts";
+import { compareAndSwapLastDreamAt, readState } from "../src/store.ts";
 import { createTempDirectory, removeTempDirectory, shellPath, skipOnWindows } from "./helpers.ts";
 
 const execFileAsync = promisify(execFile);
@@ -58,6 +71,71 @@ test("autoMemoryDirectory accepts safe paths and falls back for invalid override
 		const fallback = await resolveProjectPaths(root, invalid);
 		assert.notEqual(fallback.memoryDir, invalid);
 		assert.match(fallback.memoryDir, /project-memory.*projects.*memory/);
+	}
+});
+
+test("local storage defaults to .pi/memory and overrides autoMemoryDirectory", async (t) => {
+	const root = await createTempDirectory(t, "pi-memory-local-default-");
+	const paths = await resolveProjectPaths(root, join(root, "override"), true);
+	assert.equal(paths.memoryDir, join(root, ".pi", "memory"));
+	assert.deepEqual(await resolveProjectPaths(root, paths.memoryDir), paths);
+	await initializeProjectPaths(paths);
+	assert.deepEqual(await readdir(join(root, ".pi")), ["memory"]);
+});
+
+test("changing the local directory selects a separate memory and Dream state", async (t) => {
+	const root = await createTempDirectory(t, "pi-memory-local-custom-");
+	const defaults = await resolveProjectPaths(root, null, true);
+	await initializeProjectPaths(defaults);
+	await writeFile(join(defaults.memoryDir, "fact.md"), "old memory\n");
+	assert.equal(await compareAndSwapLastDreamAt(defaults, 0, 123), true);
+	const custom = await resolveProjectPaths(root, join(root, "ignored-override"), true, ".em");
+	assert.equal(custom.memoryDir, join(root, ".em"));
+	assert.deepEqual(await resolveProjectPaths(root, custom.memoryDir), custom);
+	assert.notEqual(custom.locksDir, defaults.locksDir);
+	assert.ok(custom.locksDir.startsWith(join(isolatedAgentDir, "project-memory", "memory-roots")));
+	await assert.rejects(stat(custom.memoryDir), { code: "ENOENT" });
+	await initializeProjectPaths(custom);
+	await assert.rejects(readFile(join(custom.memoryDir, "fact.md")), { code: "ENOENT" });
+	assert.equal(await readFile(join(defaults.memoryDir, "fact.md"), "utf8"), "old memory\n");
+	assert.equal((await readState(custom)).lastDreamAt, 0);
+	assert.equal((await readState(defaults)).lastDreamAt, 123);
+});
+
+test("a moved checkout retains Markdown and starts fresh Dream state", async (t) => {
+	const root = await createTempDirectory(t, "pi-memory-local-move-");
+	const original = join(root, "original");
+	const relocated = join(root, "relocated");
+	await mkdir(original);
+	const paths = await resolveProjectPaths(original, null, true, ".em");
+	await initializeProjectPaths(paths);
+	await writeFile(join(paths.memoryDir, "fact.md"), "portable memory\n");
+	assert.equal(await compareAndSwapLastDreamAt(paths, 0, 123), true);
+	await rename(original, relocated);
+
+	const moved = await resolveProjectPaths(relocated, null, true, ".em");
+	await initializeProjectPaths(moved);
+	assert.equal(await readFile(join(moved.memoryDir, "fact.md"), "utf8"), "portable memory\n");
+	assert.equal((await readState(moved)).lastDreamAt, 0);
+	assert.notEqual(moved.dreamStateFile, paths.dreamStateFile);
+	assert.notEqual(moved.locksDir, paths.locksDir);
+});
+
+test("direct path resolution validates the local directory", async (t) => {
+	const root = await createTempDirectory(t, "pi-memory-local-validation-");
+	const defaults = await resolveProjectPaths(root, null, true);
+	for (const name of ["../escape", ".GIT", "memory.", "LPT1.txt"])
+		assert.deepEqual(await resolveProjectPaths(root, null, true, name), defaults, name);
+	const explicitPi = await resolveProjectPaths(root, null, true, ".pi");
+	assert.equal(explicitPi.memoryDir, join(root, ".pi"));
+});
+
+test("container configuration has no effect outside local storage mode", async (t) => {
+	const root = await createTempDirectory(t, "pi-memory-nonlocal-container-");
+	for (const override of [null, join(root, "custom-memory")]) {
+		const defaults = await resolveProjectPaths(root, override);
+		assert.deepEqual(await resolveProjectPaths(root, override, false, ".em"), defaults);
+		assert.deepEqual(await resolveProjectPaths(root, override, false, "../escape"), defaults);
 	}
 });
 
@@ -208,6 +286,13 @@ test("linked worktrees use the common checkout as the Claude-compatible root", a
 	assert.equal(await readFile(marker, "utf8"), "ran\n");
 	assert.equal(linkedPaths.projectRoot, mainPaths.projectRoot);
 	assert.equal(linkedPaths.baseDir, mainPaths.baseDir);
+	for (const container of [undefined, ".em"]) {
+		const mainLocal = await resolveProjectPaths(main, null, true, container);
+		const linkedLocal = await resolveProjectPaths(linked, join(root, "ignored"), true, container);
+		assert.deepEqual(linkedLocal, mainLocal);
+		assert.equal(mainLocal.memoryDir, join(await realpath(main), container ?? join(".pi", "memory")));
+		assert.deepEqual(await resolveProjectPaths(main, mainLocal.memoryDir), mainLocal);
+	}
 });
 
 test("project path initialization keeps existing permissions and accepts a symlink memory root", async (t) => {

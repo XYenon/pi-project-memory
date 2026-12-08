@@ -39,36 +39,38 @@
 - `enabled`、`models.*`、`extraction.*` 和 `dream.*` 的修改会**立即生效**。
 - 如果重开或维持了 `enabled: true`，扩展会立即中止当前正在运行的后台提取或整理子任务（通过递增 `generation` 并触发 `AbortController`），并取消正在等待的预取和空闲计时器。
 - 如果将 `enabled` 从 `true` 改为 `false`，扩展会中止后台任务、清空内存中的路径引用与待发送更新；如果将 `enabled` 从 `false` 改为 `true`，则会按当前会话固定的目录配置初始化记忆目录。
-- `autoMemoryDirectory` 在每次会话启动（`session_start`）时会被固定到 `sessionMemoryDirectory`。在会话运行期间修改 `autoMemoryDirectory` 并执行 `/memory reload-config` **不会**切换当前会话的记忆目录，也不会迁移已有文件；命令会提示该改动将在下次会话启动后生效。
+- `autoMemoryDirectory`、`useProjectMemory` 与 `projectMemoryDirectory` 在每次会话启动（`session_start`）时固定，包括扩展以禁用状态启动的情况。重载配置或禁用/重新启用扩展**不会**把当前会话切换到其他存储根，已有文件也不会被搬移；命令会提示哪些路径变更需要新会话。
 
 ## 配置字段总表
 
 下表列出 `config.json` 支持的全部字段、类型、默认值、允许取值范围与单位：
 
-| 字段路径                           | 类型                  | 默认值      | 允许取值与约束                                                                                     | 单位                    | 简要作用                                                        |
-| ---------------------------------- | --------------------- | ----------- | -------------------------------------------------------------------------------------------------- | ----------------------- | --------------------------------------------------------------- |
-| `enabled`                          | `boolean`             | `true`      | `true` 或 `false`（非布尔值回退为 `true`）                                                         | 无                      | 扩展全局总开关；关闭时不解析或创建目录，不运行任何自动任务。    |
-| `autoMemoryDirectory`              | `string \| null`      | `null`      | `null`，或合法的绝对路径 / `~/` 开头路径（空白字符串或非法路径回退默认）                           | 无                      | 覆盖项目默认的 `memory/` 存储目录（仅下次会话启动生效）。       |
-| `models.selector.model`            | `string`              | `"inherit"` | `"inherit"`，或以第一个 `/` 分隔 `provider` 与非空 `model-id` 的字符串（`model-id` 可含 `/`）      | 无                      | Selector（相关记忆挑选）使用的模型。                            |
-| `models.selector.thinkingLevel`    | `string`              | `"off"`     | `"inherit"` \| `"off"` \| `"minimal"` \| `"low"` \| `"medium"` \| `"high"` \| `"xhigh"` \| `"max"` | 无                      | Selector 的思考预算档位（会自动夹紧到模型支持的最接近档位）。   |
-| `models.selector.maxTokens`        | `"inherit" \| number` | `512`       | `"inherit"` 或 不小于 `64` 的安全整数                                                              | 输出 token              | Selector 单次调用的最大输出 token 数。                          |
-| `models.selector.structuredOutput` | `boolean`             | `true`      | `true` 或 `false`                                                                                  | 无                      | 是否对支持的协议优先使用原生 JSON Schema 输出格式。             |
-| `models.extractor.model`           | `string`              | `"inherit"` | `"inherit"`，或以第一个 `/` 分隔 `provider` 与非空 `model-id` 的字符串（`model-id` 可含 `/`）      | 无                      | Extractor（回合后提取）使用的模型。                             |
-| `models.extractor.thinkingLevel`   | `string`              | `"inherit"` | `"inherit"` \| `"off"` \| `"minimal"` \| `"low"` \| `"medium"` \| `"high"` \| `"xhigh"` \| `"max"` | 无                      | Extractor 的思考预算档位，默认继承主会话。                      |
-| `models.extractor.maxTokens`       | `"inherit" \| number` | `"inherit"` | `"inherit"` 或 不小于 `64` 的安全整数                                                              | 输出 token              | Extractor 单次模型请求的最大输出 token 数。                     |
-| `models.dream.model`               | `string`              | `"inherit"` | `"inherit"`，或以第一个 `/` 分隔 `provider` 与非空 `model-id` 的字符串（`model-id` 可含 `/`）      | 无                      | Dream（定期整理）使用的模型。                                   |
-| `models.dream.thinkingLevel`       | `string`              | `"inherit"` | `"inherit"` \| `"off"` \| `"minimal"` \| `"low"` \| `"medium"` \| `"high"` \| `"xhigh"` \| `"max"` | 无                      | Dream 的思考预算档位，默认继承主会话。                          |
-| `models.dream.maxTokens`           | `"inherit" \| number` | `"inherit"` | `"inherit"` 或 不小于 `64` 的安全整数                                                              | 输出 token              | Dream 单次模型请求的最大输出 token 数。                         |
-| `extraction.enabled`               | `boolean`             | `true`      | `true` 或 `false`                                                                                  | 无                      | 是否开启自动提取（关闭后仍可手动运行 `/memory extract`）。      |
-| `extraction.everyNTurns`           | `number`              | `1`         | 不小于 `1` 的安全整数                                                                              | 正常结束的对话轮次      | 每累积多少个已结束轮次（settled turns）运行一次自动提取。       |
-| `extraction.idleFlushSeconds`      | `number`              | `120`       | 不小于 `0` 的安全整数（`0` 表示禁用空闲提取）                                                      | 秒                      | 轮次未达到 `everyNTurns` 时，空闲多久后自动提取未处理消息。     |
-| `extraction.maxTurns`              | `number`              | `5`         | 不小于 `1` 的安全整数                                                                              | 子 Agent 工具轮次       | Extractor 单次任务允许的最大模型请求与工具调用循环次数。        |
-| `extraction.recentMessages`        | `"inherit" \| number` | `"inherit"` | `"inherit"` 或 不小于 `3` 的安全整数                                                               | `user`/`assistant` 条数 | 每次提供给 extractor 的最近对话消息上限。                       |
-| `dream.enabled`                    | `boolean`             | `true`      | `true` 或 `false`                                                                                  | 无                      | Dream 总开关（关闭后自动整理与手动 `/memory dream` 均不可用）。 |
-| `dream.minimumHours`               | `number`              | `24`        | 不小于 `1` 的安全整数                                                                              | 小时                    | 两次自动整理尝试之间的最短间隔时间。                            |
-| `dream.minimumOtherSessions`       | `number`              | `5`         | 不小于 `1` 的安全整数                                                                              | 会话数（不含当前会话）  | 上次整理尝试后，至少需要有多少个其他项目会话更新过才触发整理。  |
-| `dream.scanThrottleSeconds`        | `number`              | `600`       | 不小于 `0` 的安全整数（`0` 表示不节流）                                                            | 秒                      | 同一进程内满足 `minimumHours` 后扫描会话目录的最短间隔时间。    |
-| `dream.maxTurns`                   | `number`              | `50`        | 不小于 `1` 的安全整数                                                                              | 子 Agent 工具轮次       | Dream 单次任务允许的最大模型请求与工具调用循环次数。            |
+| 字段路径                           | 类型                  | 默认值      | 允许取值与约束                                                                                     | 单位                    | 简要作用                                                                     |
+| ---------------------------------- | --------------------- | ----------- | -------------------------------------------------------------------------------------------------- | ----------------------- | ---------------------------------------------------------------------------- |
+| `enabled`                          | `boolean`             | `true`      | `true` 或 `false`（非布尔值回退为 `true`）                                                         | 无                      | 扩展全局总开关；关闭时不解析或创建目录，不运行任何自动任务。                 |
+| `autoMemoryDirectory`              | `string \| null`      | `null`      | `null`，或合法的绝对路径 / `~/` 开头路径（空白字符串或非法路径回退默认）                           | 无                      | 覆盖项目默认的 `memory/` 存储目录（仅下次会话启动生效）。                    |
+| `useProjectMemory`                 | `boolean`             | `false`     | `true` 或 `false`                                                                                  | 无                      | 将记忆存储在规范项目根目录下；优先于 `autoMemoryDirectory`。仅下次会话生效。 |
+| `projectMemoryDirectory`           | `string \| null`      | `null`      | 单个可移植目录名或 `null`                                                                          | 无                      | 项目根目录下的记忆目录，默认 `.pi/memory/`。仅下次会话生效。                 |
+| `models.selector.model`            | `string`              | `"inherit"` | `"inherit"`，或以第一个 `/` 分隔 `provider` 与非空 `model-id` 的字符串（`model-id` 可含 `/`）      | 无                      | Selector（相关记忆挑选）使用的模型。                                         |
+| `models.selector.thinkingLevel`    | `string`              | `"off"`     | `"inherit"` \| `"off"` \| `"minimal"` \| `"low"` \| `"medium"` \| `"high"` \| `"xhigh"` \| `"max"` | 无                      | Selector 的思考预算档位（会自动夹紧到模型支持的最接近档位）。                |
+| `models.selector.maxTokens`        | `"inherit" \| number` | `512`       | `"inherit"` 或 不小于 `64` 的安全整数                                                              | 输出 token              | Selector 单次调用的最大输出 token 数。                                       |
+| `models.selector.structuredOutput` | `boolean`             | `true`      | `true` 或 `false`                                                                                  | 无                      | 是否对支持的协议优先使用原生 JSON Schema 输出格式。                          |
+| `models.extractor.model`           | `string`              | `"inherit"` | `"inherit"`，或以第一个 `/` 分隔 `provider` 与非空 `model-id` 的字符串（`model-id` 可含 `/`）      | 无                      | Extractor（回合后提取）使用的模型。                                          |
+| `models.extractor.thinkingLevel`   | `string`              | `"inherit"` | `"inherit"` \| `"off"` \| `"minimal"` \| `"low"` \| `"medium"` \| `"high"` \| `"xhigh"` \| `"max"` | 无                      | Extractor 的思考预算档位，默认继承主会话。                                   |
+| `models.extractor.maxTokens`       | `"inherit" \| number` | `"inherit"` | `"inherit"` 或 不小于 `64` 的安全整数                                                              | 输出 token              | Extractor 单次模型请求的最大输出 token 数。                                  |
+| `models.dream.model`               | `string`              | `"inherit"` | `"inherit"`，或以第一个 `/` 分隔 `provider` 与非空 `model-id` 的字符串（`model-id` 可含 `/`）      | 无                      | Dream（定期整理）使用的模型。                                                |
+| `models.dream.thinkingLevel`       | `string`              | `"inherit"` | `"inherit"` \| `"off"` \| `"minimal"` \| `"low"` \| `"medium"` \| `"high"` \| `"xhigh"` \| `"max"` | 无                      | Dream 的思考预算档位，默认继承主会话。                                       |
+| `models.dream.maxTokens`           | `"inherit" \| number` | `"inherit"` | `"inherit"` 或 不小于 `64` 的安全整数                                                              | 输出 token              | Dream 单次模型请求的最大输出 token 数。                                      |
+| `extraction.enabled`               | `boolean`             | `true`      | `true` 或 `false`                                                                                  | 无                      | 是否开启自动提取（关闭后仍可手动运行 `/memory extract`）。                   |
+| `extraction.everyNTurns`           | `number`              | `1`         | 不小于 `1` 的安全整数                                                                              | 正常结束的对话轮次      | 每累积多少个已结束轮次（settled turns）运行一次自动提取。                    |
+| `extraction.idleFlushSeconds`      | `number`              | `120`       | 不小于 `0` 的安全整数（`0` 表示禁用空闲提取）                                                      | 秒                      | 轮次未达到 `everyNTurns` 时，空闲多久后自动提取未处理消息。                  |
+| `extraction.maxTurns`              | `number`              | `5`         | 不小于 `1` 的安全整数                                                                              | 子 Agent 工具轮次       | Extractor 单次任务允许的最大模型请求与工具调用循环次数。                     |
+| `extraction.recentMessages`        | `"inherit" \| number` | `"inherit"` | `"inherit"` 或 不小于 `3` 的安全整数                                                               | `user`/`assistant` 条数 | 每次提供给 extractor 的最近对话消息上限。                                    |
+| `dream.enabled`                    | `boolean`             | `true`      | `true` 或 `false`                                                                                  | 无                      | Dream 总开关（关闭后自动整理与手动 `/memory dream` 均不可用）。              |
+| `dream.minimumHours`               | `number`              | `24`        | 不小于 `1` 的安全整数                                                                              | 小时                    | 两次自动整理尝试之间的最短间隔时间。                                         |
+| `dream.minimumOtherSessions`       | `number`              | `5`         | 不小于 `1` 的安全整数                                                                              | 会话数（不含当前会话）  | 上次整理尝试后，至少需要有多少个其他项目会话更新过才触发整理。               |
+| `dream.scanThrottleSeconds`        | `number`              | `600`       | 不小于 `0` 的安全整数（`0` 表示不节流）                                                            | 秒                      | 同一进程内满足 `minimumHours` 后扫描会话目录的最短间隔时间。                 |
+| `dream.maxTurns`                   | `number`              | `50`        | 不小于 `1` 的安全整数                                                                              | 子 Agent 工具轮次       | Dream 单次任务允许的最大模型请求与工具调用循环次数。                         |
 
 ## 各字段详细说明与相互关系
 
@@ -95,6 +97,21 @@
      - 展开并去掉末尾斜杠后，字符长度必须至少为 3，且不能是根目录 `/` 或 Windows 盘符根（如 `C:`）。
      - 路径中任何一段目录名（按 `/` 或 `\` 拆分，不区分大小写）不能是版本控制元数据目录：`.git`、`.hg`、`.svn`、`.bzr`、`.jj`、`.sl`。
   3. `initializeProjectPaths()` 阶段：记忆根目录可使用指向有效目录的符号链接；目标为普通文件或悬空链接时初始化失败。项目状态目录和锁目录仍要求真实目录。
+
+#### `useProjectMemory` 与 `projectMemoryDirectory`
+
+- 将 `useProjectMemory` 设为 `true` 后，记忆默认保存在项目根目录的 `.pi/memory/`。`projectMemoryDirectory` 可直接指定根目录下的目录。关联的 Git worktree 使用主检出中的记忆目录。项目本地存储优先于 `autoMemoryDirectory`。
+- 目录名只能由 1 到 255 个 ASCII 字母、数字、点、下划线或连字符组成。空名称、`.`、`..`、末尾点号、路径分隔符、VCS 元数据目录名（如 `.git`）和 Windows 保留设备名均无效。未设置、设为 `null` 或值无效时，使用 `.pi/memory/`。
+- Markdown 随检出目录移动。Dream 状态与锁留在 agent 目录下。如果新路径没有对应的 agent 状态，Dream 会重新计时。如需手动搬移记忆文件，请先停止使用这两个目录的会话并备份文件。
+
+下面的用户级配置会从下次会话起使用 `<项目根目录>/.memory/`。
+
+```json
+{
+  "useProjectMemory": true,
+  "projectMemoryDirectory": ".memory"
+}
+```
 
 ### 2. 模型配置（`models`）
 
@@ -153,6 +170,8 @@
 {
   "enabled": true,
   "autoMemoryDirectory": null,
+  "useProjectMemory": false,
+  "projectMemoryDirectory": null,
   "models": {
     "selector": {
       "model": "inherit",
@@ -248,9 +267,9 @@
 │   │   │   ├── MEMORY.md                    # 记忆索引文件（每次请求前自动裁剪并注入系统上下文）
 │   │   │   ├── <topic>.md                   # 主题记忆文件（支持嵌套子目录，如 nested/fact.md）
 │   │   │   └── .<name>.<pid>.<uuid>.tmp     # 原子写入期间短暂存在的临时文件（发布后立即删除）
-│   │   └── stores/                          # 当配置了有效 autoMemoryDirectory 时使用的状态隔离目录
+│   │   └── stores/                          # 使用非默认记忆目录时的状态隔离目录
 │   │       └── <memory-root-hash>/          # 按自定义 memory 目录真实路径计算的 24 位 SHA-256
-│   │           └── state.json               # 自定义目录模式下的项目状态文件路径（paths.stateFile）
+│   │           └── state.json               # 项目本地或自定义目录模式下的项目状态文件路径（paths.stateFile）
 │   └── <project-key>-<project-root-hash>/   # 当不同项目的 sanitized key 发生碰撞时自动启用的消歧命名空间
 │       └── ...                              # 结构与 <project-key>/ 完全一致
 └── memory-roots/                            # 按实际 memory 根目录共享的协调目录
@@ -299,7 +318,11 @@
   - `paths.baseDir` 为 `projects/<namespace>`。
   - `paths.memoryDir` 为 `projects/<namespace>/memory`。
   - `paths.stateFile` 为 `projects/<namespace>/state.json`。
-- **自定义目录模式（`autoMemoryDirectory` 为合法路径）**：
+- **项目本地模式（`useProjectMemory: true`）**：
+  - `paths.memoryDir` 为 `<projectRoot>/<projectMemoryDirectory>`，默认为 `<projectRoot>/.pi/memory`。
+  - 该模式优先于 `autoMemoryDirectory`。
+  - 状态和锁使用与下文自定义目录模式相同的 agent 目录布局。
+- **自定义目录模式（`useProjectMemory: false` 且 `autoMemoryDirectory` 为合法路径）**：
   - `paths.memoryDir` 为展开并规范化后的自定义路径。
   - 扩展会对 `paths.memoryDir` 解析最深已存在祖先的 `realpath` 并做 NFC 归一化，计算 24 位 SHA-256 得到 `<memory-root-hash>`。
   - `paths.baseDir` 为 `projects/<namespace>/stores/<memory-root-hash>`（初始化时会创建该私有目录）。

@@ -39,7 +39,7 @@ When you run `/memory reload-config`:
 - Changes to `enabled`, `models.*`, `extraction.*`, and `dream.*` take effect **immediately**.
 - If `enabled: true` is kept or set, the extension immediately stops the background extraction or consolidation sub-tasks that are running. It does this by incrementing `generation` and triggering an `AbortController`. It also cancels any prefetch that is waiting and any idle timer.
 - If `enabled` changes from `true` to `false`, the extension stops background tasks. It clears the path references in memory and any pending updates. If `enabled` changes from `false` to `true`, the extension initializes the memory directory with the directory settings that the current session fixed.
-- `autoMemoryDirectory` is fixed to `sessionMemoryDirectory` at each session start (`session_start`). If you change `autoMemoryDirectory` while a session is running and then run `/memory reload-config`, the current session's memory directory does **not** change. Existing files are not moved either. The command tells you that the change takes effect after the next session start.
+- `autoMemoryDirectory`, `useProjectMemory`, and `projectMemoryDirectory` are fixed at each session start (`session_start`), including when the extension starts disabled. Reloading or disabling/re-enabling the extension does **not** switch the current session to a different storage root. Existing files are not moved. The command tells you when a path change requires a new session.
 
 ## Configuration field reference
 
@@ -49,6 +49,8 @@ The table below lists all fields that `config.json` supports, with their types, 
 | ---------------------------------- | --------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
 | `enabled`                          | `boolean`             | `true`      | `true` or `false` (non-boolean values fall back to `true`)                                                                  | None                                        | Global switch for the extension. When it is off, directories are not parsed or created, and no automatic task runs.               |
 | `autoMemoryDirectory`              | `string \| null`      | `null`      | `null`, or a valid absolute path or a path that starts with `~/` (blank strings and invalid paths fall back to the default) | None                                        | Overrides the default `memory/` storage directory of the project. Takes effect only at the next session start.                    |
+| `useProjectMemory`                 | `boolean`             | `false`     | `true` or `false`                                                                                                           | None                                        | Store memory under the canonical project root; overrides `autoMemoryDirectory`. Next session only.                                |
+| `projectMemoryDirectory`           | `string \| null`      | `null`      | One portable directory name or `null`                                                                                       | None                                        | Memory directory directly under the project root. Defaults to `.pi/memory/`. Next session only.                                   |
 | `models.selector.model`            | `string`              | `"inherit"` | `"inherit"`, or a string whose first `/` separates `provider` from a non-empty `model-id` (`model-id` may contain `/`)      | None                                        | Model used by the selector, which picks relevant memories.                                                                        |
 | `models.selector.thinkingLevel`    | `string`              | `"off"`     | `"inherit"` \| `"off"` \| `"minimal"` \| `"low"` \| `"medium"` \| `"high"` \| `"xhigh"` \| `"max"`                          | None                                        | Thinking budget level for the selector, clamped to the model's supported levels.                                                  |
 | `models.selector.maxTokens`        | `"inherit" \| number` | `512`       | `"inherit"`, or A safe integer at least `64`                                                                                | Output tokens                               | Maximum number of output tokens for one selector call.                                                                            |
@@ -95,6 +97,21 @@ The table below lists all fields that `config.json` supports, with their types, 
      - After expansion and removal of the trailing slash, the path must be at least 3 characters long. It cannot be the root `/` or a Windows drive root such as `C:`.
      - No directory name in the path (split by `/` or `\`, case-insensitive) may be a version control metadata directory: `.git`, `.hg`, `.svn`, `.bzr`, `.jj`, or `.sl`.
   3. At `initializeProjectPaths()`: The memory root may be a symbolic link to an existing directory. Regular-file targets and dangling links fail initialization. Project state and lock roots still require real directories.
+
+#### `useProjectMemory` and `projectMemoryDirectory`
+
+- Set `useProjectMemory` to `true` to store memory in `.pi/memory/` under the project root. `projectMemoryDirectory` selects a directory directly under that root. Linked Git worktrees use the main checkout's memory directory. Project-local storage takes precedence over `autoMemoryDirectory`.
+- The directory name must be 1-255 ASCII letters, digits, dots, underscores, or hyphens. Empty names, `.`/`..`, trailing dots, path separators, VCS metadata names such as `.git`, and Windows reserved device names are rejected. Missing, `null`, and invalid values select `.pi/memory/`.
+- Markdown moves with the checkout. Dream state and locks stay under the agent directory. A new memory path starts with a fresh Dream schedule if it has no agent state. To move memory files between directories, stop the sessions using either directory and back up the files first.
+
+This user-level config uses `<project-root>/.memory/` from the next session.
+
+```json
+{
+  "useProjectMemory": true,
+  "projectMemoryDirectory": ".memory"
+}
+```
 
 ### 2. Model settings (`models`)
 
@@ -153,6 +170,8 @@ When the model that the extractor or dream actually resolves to has the same `pr
 {
   "enabled": true,
   "autoMemoryDirectory": null,
+  "useProjectMemory": false,
+  "projectMemoryDirectory": null,
   "models": {
     "selector": {
       "model": "inherit",
@@ -248,9 +267,9 @@ After the extension is enabled in a trusted project, it uses the following file 
 │   │   │   ├── MEMORY.md                    # Memory index file (trimmed before each request and injected into the system context)
 │   │   │   ├── <topic>.md                   # Topic memory file (nested subdirectories are supported, such as nested/fact.md)
 │   │   │   └── .<name>.<pid>.<uuid>.tmp     # Temporary file that exists briefly during an atomic write (deleted right after publishing)
-│   │   └── stores/                          # State isolation directory used when a valid autoMemoryDirectory is configured
+│   │   └── stores/                          # State isolation directory used with a non-default memory directory
 │   │       └── <memory-root-hash>/          # 24-character SHA-256 of the real path of the custom memory directory
-│   │           └── state.json               # Project state file path in custom directory mode (paths.stateFile)
+│   │           └── state.json               # Project state file path in project-local or custom mode (paths.stateFile)
 │   └── <project-key>-<project-root-hash>/   # Disambiguation namespace enabled automatically when the sanitized keys of two projects collide
 │       └── ...                              # Structure is exactly the same as <project-key>/
 └── memory-roots/                            # Coordination directory shared by each actual memory root
@@ -299,7 +318,11 @@ The extension manages the **project namespace** and the actual **memory root** s
   - `paths.baseDir` is `projects/<namespace>`.
   - `paths.memoryDir` is `projects/<namespace>/memory`.
   - `paths.stateFile` is `projects/<namespace>/state.json`.
-- **Custom directory mode (`autoMemoryDirectory` is a valid path)**:
+- **Project-local mode (`useProjectMemory: true`)**:
+  - `paths.memoryDir` is `<projectRoot>/<projectMemoryDirectory>` when set and `<projectRoot>/.pi/memory` by default.
+  - This mode takes precedence over `autoMemoryDirectory`.
+  - State and locks use the same agent-directory layout as custom directory mode below.
+- **Custom directory mode (`useProjectMemory: false` and `autoMemoryDirectory` is a valid path)**:
   - `paths.memoryDir` is the expanded and normalized custom path.
   - The extension resolves the `realpath` of the deepest existing ancestor of `paths.memoryDir`, normalizes it with NFC, and computes a 24-character SHA-256. The result is `<memory-root-hash>`.
   - `paths.baseDir` is `projects/<namespace>/stores/<memory-root-hash>`. Initialization creates this private directory.
@@ -311,7 +334,7 @@ The extension manages the **project namespace** and the actual **memory root** s
   - This means that if you write the default path explicitly into `autoMemoryDirectory` (or point to the same directory through a symbolic link alias), or if two different projects mount the same shared memory directory through `autoMemoryDirectory`, they compute the same `<memory-root-hash>`. They then **automatically share one set of cross-process locks (`locks/`) and one Dream consolidation timestamp (`dreamStateFile`)**. The same memory directory is never consolidated by two runs at the same time.
 - **The specific roles of the three `state.json` paths in the current implementation**:
   1. `memory-roots/<memory-root-hash>/state.json` (`paths.dreamStateFile`): This is the **only** state file that the current version actually writes. Its format is `{"schemaVersion": 1, "lastDreamAt": <millisecond timestamp>}`. Each time Dream acquires the lock and records an attempt time, or rolls back a time after a fork exception, it writes this file.
-  2. `projects/<namespace>/state.json` (`paths.stateFile` in default mode) and `projects/<namespace>/stores/<memory-root-hash>/state.json` (`paths.stateFile` in custom mode): When `readState()` reads the consolidation state, the extension reads `paths.dreamStateFile` first. If `paths.dreamStateFile` does not exist (`ENOENT`), the extension falls back to reading `paths.stateFile`. It also reads the legacy field name `lastSuccessfulDreamAt`. This keeps the consolidation time records of the older version without loss.
+  2. `projects/<namespace>/state.json` (`paths.stateFile` in default mode) and `projects/<namespace>/stores/<memory-root-hash>/state.json` (`paths.stateFile` in project-local or custom mode): When `readState()` reads the consolidation state, the extension reads `paths.dreamStateFile` first. If `paths.dreamStateFile` does not exist (`ENOENT`), the extension falls back to reading `paths.stateFile`. It also reads the legacy field name `lastSuccessfulDreamAt`. This keeps the consolidation time records of the older version without loss.
 
 ### 4. Lock files, recovery locks, and temporary files
 

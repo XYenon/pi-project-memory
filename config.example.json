@@ -1,6 +1,8 @@
 {
   "enabled": true,
   "autoMemoryDirectory": null,
+  "useProjectMemory": false,
+  "projectMemoryDirectory": null,
   "shellPath": null,
   "models": {
     "selector": {
