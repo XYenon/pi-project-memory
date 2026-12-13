@@ -39,6 +39,7 @@ export function createChildCodemode(
 		},
 		getActiveTools: () => [...directTools.map((tool) => tool.name), "codemode"],
 		getAllTools: () => directTools,
+		getPendingNamespaces: () => [],
 		getSettings: () => ({ codemode: options }),
 		appendEntry: (customType: string, data: unknown) => sessionManager.appendCustomEntry(customType, data),
 	} as unknown as ExtensionAPI;
