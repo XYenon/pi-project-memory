@@ -13,6 +13,7 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 	type KeybindingsManager as ExtensionKeybindingsManager,
+	initTheme,
 	keyHint,
 	keyText,
 	type MessageRenderer,
@@ -23,6 +24,7 @@ import {
 	type Component,
 	type EditorComponent,
 	KeybindingsManager,
+	stripTerminalSequences,
 	type TUI,
 	TUI_KEYBINDINGS,
 } from "@earendil-works/pi-tui";
@@ -1043,6 +1045,53 @@ test("recall prefetch waits two seconds, then delivers a late Pi steering messag
 	assert.deepEqual(sent.options, { deliverAs: "steer" });
 	await new Promise<void>((resolve) => setImmediate(resolve));
 	assert.equal(harness.extension.sentMessages.length, 1);
+});
+
+test("the TUI shows a prompt that waits for recall until Pi adds it to the chat", async (t) => {
+	const harness = await createLifecycleHarness(t, {
+		config: { extraction: { enabled: false }, dream: { enabled: false } },
+	});
+	await writeFile(join(harness.paths.memoryDir, "topic.md"), "---\ndescription: topic\n---\nfact\n");
+	initTheme("dark");
+	const widgets: unknown[] = [];
+	const context = harness.context as ExtensionContext & { mode: string };
+	context.ui.setWidget = (_key: string, content: unknown) => widgets.push(content);
+	const submit = async (prompt: string, waitsInTui = false) => {
+		const selector = deferred<any>();
+		harness.faux.setResponses([async () => selector.promise]);
+		const before = widgets.length;
+		const start = { prompt, systemPromptOptions: { sections: {} as Record<string, string> } };
+		const accepted = harness.extension.emit("before_agent_start", start, context);
+		if (waitsInTui) await eventually(() => widgets.length > before, "the waiting prompt was not shown");
+		const shown = widgets.at(-1);
+		selector.resolve(fauxAssistantMessage(fauxToolCall("select_memories", { selected_memories: [] })));
+		await accepted;
+		return shown;
+	};
+	const render = (widget: unknown) =>
+		(widget as (tui: TUI, theme: Theme) => Component)({} as TUI, { fg: (_: string, text: string) => text } as Theme)
+			.render(80)
+			.map((line) => stripTerminalSequences(line).trim())
+			.filter(Boolean);
+
+	context.mode = "rpc";
+	await submit("recall the topic");
+	context.mode = "tui";
+	await submit("continue");
+	assert.deepEqual(widgets, [], "a widget appeared without a TUI or without a wait");
+
+	assert.deepEqual(render(await submit("recall the topic", true)), ["recall the topic"]);
+	assert.ok(harness.editorSnapshots.some((frame) => frame.includes("Recalling memories")));
+	assert.doesNotMatch(harness.editorSnapshots.at(-1) ?? "", /Recalling/);
+	assert.equal(widgets.length, 1, "the prompt disappeared before Pi added it to the chat");
+	await harness.extension.emit("message_start", { message: { role: "assistant", content: [] } }, context);
+	assert.equal(widgets.length, 1);
+	await harness.extension.emit("message_start", { message: { role: "user", content: "recall the topic" } }, context);
+	assert.deepEqual(widgets.slice(1), [undefined]);
+
+	const skill =
+		'<skill name="review" location="/skills/review/SKILL.md">\nlong instructions\n</skill>\n\ncheck the diff';
+	assert.deepEqual(render(await submit(skill, true)), ["/skill:review check the diff"]);
 });
 
 test("delayed recall excludes memories fully read while selection is pending without charging them", async (t) => {

@@ -92,7 +92,7 @@ PI_OFFLINE=1 pi --no-extensions --extension ./index.ts --list-models __no_such_m
 - `tests/restricted-bash.test.ts`：验证删除命令的静态 AST 参数解析、转义空格、引号拼接与续行，并验证动态展开、重定向和多命令串联不会触发删除。
 - `tests/claude-permissions.test.ts`：验证正文原样落盘、两种后台角色均可读取原始 session，以及 Git 配置包含 include 或 helper 时仍可执行只读查询。
 - `tests/concurrency.test.ts`：验证后台任务锁、dream 时间戳 CAS 与并发编辑的完整文件发布，不要求跨进程编辑只能有一个成功。
-- `tests/lifecycle.test.ts`：端到端验证 Pi 钩子生命周期，包括项目信任门控、`enabled: false` 延迟初始化、2 秒预取等待与延迟 `steer` 送达、普通与排队输入的空白门槛、图片归一化去重、完整读取抑制与分支恢复、满 48 小时过期提醒、写后 lint、主 Agent 直接写入去重、三词用户正文门槛、新输入触发 `trailingExtraction`、会话压缩前提取与状态重置、dream 尝试时间保留与异常回滚，以及进程内后台 usage 累计。
+- `tests/lifecycle.test.ts`：端到端验证 Pi 钩子生命周期，包括项目信任门控、`enabled: false` 延迟初始化、2 秒预取等待与延迟 `steer` 送达、等待期间显示已提交的提示词、普通与排队输入的空白门槛、图片归一化去重、完整读取抑制与分支恢复、满 48 小时过期提醒、写后 lint、主 Agent 直接写入去重、三词用户正文门槛、新输入触发 `trailingExtraction`、会话压缩前提取与状态重置、dream 尝试时间保留与异常回滚，以及进程内后台 usage 累计。
 
 缓存回归覆盖索引快照及刷新边界、完整 selector 目录的已读过滤、短期缓存与稳定会话缓存标识、同模型父前缀及 Faux 缓存命中、声明保留但不能执行的父工具、受限写入，以及跨模型、schema 不兼容、整数消息上限和图片阻止时的独立请求回退。Faux 命中只验证请求复用机制，不代表真实 provider 的命中率或账单。
 

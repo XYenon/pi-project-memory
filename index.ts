@@ -32,6 +32,7 @@ import {
 	isContainedPath,
 	resolveProjectPaths,
 } from "./src/paths.ts";
+import { hidePendingPrompt, showPendingPrompt } from "./src/pending-prompt.ts";
 import {
 	dreamPrompt,
 	extractionPrompt,
@@ -391,6 +392,10 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		};
 	}
 
+	pi.on("message_start", (event, ctx) => {
+		if (event.message.role === "user") hidePendingPrompt(ctx);
+	});
+
 	// Raw input can still be transformed or handled by another extension.
 	pi.on("message_end", (event, ctx) => {
 		const state = runtime;
@@ -445,11 +450,17 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 
 		if (!prefetch) return updateMessage(drainMemoryUpdates(state));
 		if (!prefetch.result) {
+			showPendingPrompt(ctx, prefetch.query);
+			if (ctx.mode === "tui") {
+				state.maintenanceStatus ??= new MemoryStatus(ctx.ui);
+				state.maintenanceStatus.setRecalling(true);
+			}
 			const remaining = Math.max(0, prefetch.startedAt + RECALL_PREFETCH_DEADLINE_MS - Date.now());
 			await waitWithTimeout(
 				prefetch.promise.catch(() => undefined),
 				remaining,
 			);
+			state.maintenanceStatus?.setRecalling(false);
 		}
 		if (prefetch.result) {
 			const message = await consumeRecallPrefetch(state, prefetch, ctx);
