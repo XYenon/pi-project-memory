@@ -97,6 +97,42 @@ test("narrow borders fit terminal columns and preserve the input scroll indicato
 	}
 });
 
+test("recall shows at the place of the working indicator, separately from background tasks", (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
+	const h = harness();
+	t.after(() => h.status.dispose());
+	const editor = h.editor() as CustomEditor;
+	const lines = (width = 80) => editor.render(width).map((line) => stripTerminalSequences(line));
+	const idle = lines();
+	h.status.setMessage("Memory: Extracting");
+	h.status.setRecalling(true);
+	const active = lines();
+	assert.equal(active.length, idle.length);
+	assert.match(active[0]!, /^── ⠋ Recalling memories ─+$/);
+	assert.match(active.at(-1)!, /⠋ Memory: Extracting ──$/);
+	const topBorder = (width: number, hidden = 0) =>
+		stripTerminalSequences(
+			(editor as CustomEditor & { renderTopBorder(width: number, hidden: number): string }).renderTopBorder(
+				width,
+				hidden,
+			),
+		);
+	assert.ok(topBorder(40, 2).includes("↑ 2 more"));
+	for (let width = 0; width <= 100; width++) {
+		const border = topBorder(width);
+		assert.equal(visibleWidth(border), width, `width ${width}`);
+		if (width >= 6) assert.ok(border.includes("⠋"), `width ${width}: ${border}`);
+	}
+
+	h.status.setRecalling(false);
+	assert.equal(lines()[0], idle[0]);
+	assert.match(lines().at(-1)!, /Memory: Extracting/);
+	h.status.setMessage(undefined);
+	const stopped = h.renders();
+	t.mock.timers.tick(800);
+	assert.equal(h.renders(), stopped, "a finished recall must not retain an animation timer");
+});
+
 test("existing editor factories and keyboard handling survive installation and cleanup", (t) => {
 	let created: CustomEditor | undefined;
 	const previous: Factory = (tui, theme, keys) => {

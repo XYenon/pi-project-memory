@@ -335,6 +335,17 @@ async function requestSelector(options: {
 	return stream.result();
 }
 
+export function unreadTopics(
+	topics: MemoryTopic[],
+	alreadyRecalled: ReadonlyMap<string, number> | ReadonlySet<string>,
+): MemoryTopic[] {
+	return topics.filter((topic) => {
+		if (!(alreadyRecalled instanceof Map)) return !alreadyRecalled.has(topic.filename);
+		const recalledMtime = alreadyRecalled.get(topic.filename);
+		return recalledMtime === undefined || (Number.isFinite(recalledMtime) && recalledMtime !== topic.mtimeMs);
+	});
+}
+
 export async function selectRelevantMemories(
 	query: string,
 	topics: MemoryTopic[],
@@ -345,14 +356,7 @@ export async function selectRelevantMemories(
 	signal?: AbortSignal,
 	onUsage?: (usage: Usage) => void,
 ): Promise<string[]> {
-	const candidates = topics.filter((topic) => {
-		if (alreadyRecalled instanceof Map) {
-			if (!alreadyRecalled.has(topic.filename)) return true;
-			const recalledMtime = alreadyRecalled.get(topic.filename);
-			return Number.isFinite(recalledMtime) && recalledMtime !== topic.mtimeMs;
-		}
-		return !alreadyRecalled.has(topic.filename);
-	});
+	const candidates = unreadTopics(topics, alreadyRecalled);
 	if (candidates.length === 0) return [];
 	const roleConfig = config.models.selector;
 	const model = resolveRoleModel("selector", roleConfig, ctx);
