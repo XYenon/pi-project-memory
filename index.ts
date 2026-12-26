@@ -24,6 +24,7 @@ import {
 	type SelectorHistoryEntry,
 	sanitizeRecentMessages,
 	selectRelevantMemories,
+	unreadTopics,
 } from "./src/models.ts";
 import {
 	assertContainedMarkdown,
@@ -32,7 +33,7 @@ import {
 	isContainedPath,
 	resolveProjectPaths,
 } from "./src/paths.ts";
-import { hidePendingPrompt, showPendingPrompt } from "./src/pending-prompt.ts";
+import { PendingPrompt } from "./src/pending-prompt.ts";
 import {
 	dreamPrompt,
 	extractionPrompt,
@@ -102,6 +103,8 @@ interface RecallPrefetch {
 	consuming: boolean;
 	consumed: boolean;
 	waiting: boolean;
+	waitingForModel: boolean;
+	onModelWait?: () => void;
 }
 
 interface RuntimeState {
@@ -160,6 +163,7 @@ interface RuntimeState {
 export default function projectMemoryExtension(pi: ExtensionAPI) {
 	let runtime: RuntimeState | undefined;
 	let blockedByTrust = false;
+	const pendingPrompt = new PendingPrompt();
 	const backgroundUsage = processBackgroundUsage();
 	pi.registerMessageRenderer(RECALL_MESSAGE, renderMemoryMessage);
 	pi.registerMessageRenderer(UPDATE_MESSAGE, renderMemoryMessage);
@@ -181,6 +185,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", async (event, ctx) => {
+		pendingPrompt.hide(ctx);
 		runtime?.maintenanceStatus?.dispose();
 		runtime?.prefetch?.controller.abort();
 		blockedByTrust = !ctx.isProjectTrusted();
@@ -273,6 +278,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 			consuming: false,
 			consumed: false,
 			waiting: false,
+			waitingForModel: false,
 		};
 		prefetch.promise = (async (): Promise<RecallPrefetchResult> => {
 			try {
@@ -280,6 +286,9 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 				if (controller.signal.aborted) return { recalls: [] };
 				const recalled = new Map(state.recalled);
 				const topics = await scanTopics(paths.memoryDir);
+				if (unreadTopics(topics, recalled).length === 0) return { recalls: [] };
+				prefetch.waitingForModel = true;
+				prefetch.onModelWait?.();
 				const selected = await selectRelevantMemories(
 					normalized,
 					topics,
@@ -393,7 +402,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 	}
 
 	pi.on("message_start", (event, ctx) => {
-		if (event.message.role === "user") hidePendingPrompt(ctx);
+		if (event.message.role === "user") pendingPrompt.hide(ctx);
 	});
 
 	// Raw input can still be transformed or handled by another extension.
@@ -417,6 +426,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		const state = runtime;
 		const paths = state?.paths;
 		if (state && !ctx.isProjectTrusted()) {
+			pendingPrompt.hide(ctx);
 			cancelRecallPrefetch(state);
 			invalidatePasses(state);
 			updateMaintenanceStatus(ctx, state);
@@ -450,17 +460,25 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 
 		if (!prefetch) return updateMessage(drainMemoryUpdates(state));
 		if (!prefetch.result) {
-			showPendingPrompt(ctx, prefetch.query);
 			if (ctx.mode === "tui") {
-				state.maintenanceStatus ??= new MemoryStatus(ctx.ui);
-				state.maintenanceStatus.setRecalling(true);
+				const showWaiting = () => {
+					pendingPrompt.show(ctx, prefetch.query, pi.getSettings().outputPad ?? 1);
+					state.maintenanceStatus ??= new MemoryStatus(ctx.ui);
+					state.maintenanceStatus.setRecalling(true);
+				};
+				if (prefetch.waitingForModel) showWaiting();
+				else prefetch.onModelWait = showWaiting;
 			}
 			const remaining = Math.max(0, prefetch.startedAt + RECALL_PREFETCH_DEADLINE_MS - Date.now());
-			await waitWithTimeout(
-				prefetch.promise.catch(() => undefined),
-				remaining,
-			);
-			state.maintenanceStatus?.setRecalling(false);
+			try {
+				await waitWithTimeout(
+					prefetch.promise.catch(() => undefined),
+					remaining,
+				);
+			} finally {
+				prefetch.onModelWait = undefined;
+				state.maintenanceStatus?.setRecalling(false);
+			}
 		}
 		if (prefetch.result) {
 			const message = await consumeRecallPrefetch(state, prefetch, ctx);
@@ -595,6 +613,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_settled", async (event, ctx) => {
+		pendingPrompt.hide(ctx);
 		const state = runtime;
 		if (!state?.config.enabled || !state.paths || !ctx.isProjectTrusted() || event.aborted || state.shuttingDown)
 			return;
@@ -623,6 +642,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_compact", (_event, ctx) => {
+		pendingPrompt.hide(ctx);
 		const state = runtime;
 		if (!state) return;
 		const extractionConsumed = state.compactionCursorOutcome === "consumed";
@@ -647,13 +667,15 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		if (runtime) runtime.compactionCursorOutcome = undefined;
 	});
 
-	const cancelPrefetchForNavigation = () => {
+	const cancelPrefetchForNavigation = (_event: unknown, ctx: ExtensionContext) => {
+		pendingPrompt.hide(ctx);
 		if (runtime) cancelRecallPrefetch(runtime);
 	};
 	pi.on("session_before_switch", cancelPrefetchForNavigation);
 	pi.on("session_before_fork", cancelPrefetchForNavigation);
 	pi.on("session_before_tree", cancelPrefetchForNavigation);
 	pi.on("session_tree", async (_event, ctx) => {
+		pendingPrompt.hide(ctx);
 		const state = runtime;
 		if (!state) return;
 		cancelRecallPrefetch(state);
@@ -667,6 +689,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async (_event, ctx) => {
+		pendingPrompt.hide(ctx);
 		const state = runtime;
 		if (!state) return;
 		state.shuttingDown = true;

@@ -54,10 +54,12 @@ export class MemoryStatus {
 			if (renderTopBorder) {
 				bordered.renderTopBorder = (width, hidden) => {
 					const original = renderTopBorder(width, hidden);
-					if (!this.recallLoader || hidden > 0) return original;
-					const status = loaderText(this.recallLoader, width);
-					const rest = width - visibleWidth(status) - 4;
-					return rest < 1 ? original : `${color("── ")}${status}${color(` ${"─".repeat(rest)}`)}`;
+					if (!this.recallLoader || hidden > 0 || width < 6) return original;
+					const status = loaderText(this.recallLoader, width - STATUS_CHROME_WIDTH - 1);
+					const statusWidth = visibleWidth(status);
+					if (statusWidth === 0) return original;
+					const rest = width - statusWidth - STATUS_CHROME_WIDTH;
+					return `${color("── ")}${status}${color(` ${"─".repeat(rest)}`)}`;
 				};
 			}
 			bordered.renderBottomBorder = (width, hidden) => {

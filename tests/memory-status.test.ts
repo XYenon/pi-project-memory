@@ -110,7 +110,19 @@ test("recall shows at the place of the working indicator, separately from backgr
 	assert.equal(active.length, idle.length);
 	assert.match(active[0]!, /^── ⠋ Recalling memories ─+$/);
 	assert.match(active.at(-1)!, /⠋ Memory: Extracting ──$/);
-	for (let width = 1; width <= 100; width++) assert.equal(visibleWidth(lines(width)[0]!), width, `width ${width}`);
+	const topBorder = (width: number, hidden = 0) =>
+		stripTerminalSequences(
+			(editor as CustomEditor & { renderTopBorder(width: number, hidden: number): string }).renderTopBorder(
+				width,
+				hidden,
+			),
+		);
+	assert.ok(topBorder(40, 2).includes("↑ 2 more"));
+	for (let width = 0; width <= 100; width++) {
+		const border = topBorder(width);
+		assert.equal(visibleWidth(border), width, `width ${width}`);
+		if (width >= 6) assert.ok(border.includes("⠋"), `width ${width}: ${border}`);
+	}
 
 	h.status.setRecalling(false);
 	assert.equal(lines()[0], idle[0]);

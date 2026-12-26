@@ -135,6 +135,7 @@ async function createLifecycleHarness(
 	const faux = createFauxCore({ models: [{ id: "lifecycle-model", reasoning: false }] });
 	const notices: Array<{ message: string; level: string }> = [];
 	const statusUpdates: Array<{ key: string; text: string | undefined }> = [];
+	const widgets: unknown[] = [];
 	const editorSnapshots: string[] = [];
 	let editorFactory: ReturnType<ExtensionContext["ui"]["getEditorComponent"]>;
 	let editor: EditorComponent | undefined;
@@ -169,6 +170,7 @@ async function createLifecycleHarness(
 		ui: {
 			notify: (message: string, level: string) => notices.push({ message, level }),
 			setStatus: (key: string, text: string | undefined) => statusUpdates.push({ key, text }),
+			setWidget: (_key: string, content: unknown) => widgets.push(content),
 			getEditorComponent: () => editorFactory,
 			setEditorComponent: (factory: typeof editorFactory) => {
 				editorFactory = factory;
@@ -211,6 +213,7 @@ async function createLifecycleHarness(
 		faux,
 		notices,
 		statusUpdates,
+		widgets,
 		editorSnapshots,
 		projection,
 		context,
@@ -1051,11 +1054,11 @@ test("the TUI shows a prompt that waits for recall until Pi adds it to the chat"
 	const harness = await createLifecycleHarness(t, {
 		config: { extraction: { enabled: false }, dream: { enabled: false } },
 	});
-	await writeFile(join(harness.paths.memoryDir, "topic.md"), "---\ndescription: topic\n---\nfact\n");
 	initTheme("dark");
-	const widgets: unknown[] = [];
 	const context = harness.context as ExtensionContext & { mode: string };
-	context.ui.setWidget = (_key: string, content: unknown) => widgets.push(content);
+	const { widgets } = harness;
+	const emitUserStart = (content: string) =>
+		harness.extension.emit("message_start", { message: { role: "user", content } }, context);
 	const submit = async (prompt: string, waitsInTui = false) => {
 		const selector = deferred<any>();
 		harness.faux.setResponses([async () => selector.promise]);
@@ -1068,17 +1071,32 @@ test("the TUI shows a prompt that waits for recall until Pi adds it to the chat"
 		await accepted;
 		return shown;
 	};
-	const render = (widget: unknown) =>
+	const renderRaw = (widget: unknown) =>
 		(widget as (tui: TUI, theme: Theme) => Component)({} as TUI, { fg: (_: string, text: string) => text } as Theme)
 			.render(80)
-			.map((line) => stripTerminalSequences(line).trim())
+			.map((line) => stripTerminalSequences(line));
+	const render = (widget: unknown) =>
+		renderRaw(widget)
+			.map((line) => line.trim())
 			.filter(Boolean);
+
+	// Zero topics (both first turn and cached-index second turn): no selector LLM call, so no widget or border flash.
+	context.mode = "tui";
+	await submit("recall before any topics exist");
+	await emitUserStart("recall before any topics exist");
+	await submit("second turn still has no topics");
+	await emitUserStart("second turn still has no topics");
+	assert.deepEqual(widgets, [], "a widget appeared or was cleared when there were no candidate topics");
+	assert.equal(harness.editorSnapshots.length, 0);
+
+	await writeFile(join(harness.paths.memoryDir, "topic.md"), "---\ndescription: topic\n---\nfact\n");
 
 	context.mode = "rpc";
 	await submit("recall the topic");
 	context.mode = "tui";
 	await submit("continue");
-	assert.deepEqual(widgets, [], "a widget appeared without a TUI or without a wait");
+	await emitUserStart("continue");
+	assert.deepEqual(widgets, [], "a widget appeared or was cleared without a TUI or without a wait");
 
 	assert.deepEqual(render(await submit("recall the topic", true)), ["recall the topic"]);
 	assert.ok(harness.editorSnapshots.some((frame) => frame.includes("Recalling memories")));
@@ -1086,12 +1104,27 @@ test("the TUI shows a prompt that waits for recall until Pi adds it to the chat"
 	assert.equal(widgets.length, 1, "the prompt disappeared before Pi added it to the chat");
 	await harness.extension.emit("message_start", { message: { role: "assistant", content: [] } }, context);
 	assert.equal(widgets.length, 1);
-	await harness.extension.emit("message_start", { message: { role: "user", content: "recall the topic" } }, context);
+	await emitUserStart("recall the topic");
 	assert.deepEqual(widgets.slice(1), [undefined]);
+	// Repeated message_start when no widget is shown must not trigger extra setWidget clears.
+	await emitUserStart("another");
+	assert.equal(widgets.length, 2);
 
+	// Cleanup without message_start (e.g. run settled or session shut down before user message_start).
 	const skill =
 		'<skill name="review" location="/skills/review/SKILL.md">\nlong instructions\n</skill>\n\ncheck the diff';
-	assert.deepEqual(render(await submit(skill, true)), ["/skill:review check the diff"]);
+	harness.extension.api.getSettings = () => ({ outputPad: 0 });
+	const skillWidget = await submit(skill, true);
+	assert.deepEqual(render(skillWidget), ["/skill:review check the diff"]);
+	assert.ok(
+		renderRaw(skillWidget).some((line) => line.startsWith("/skill:review check the diff")),
+		"pending prompt should respect outputPad setting",
+	);
+	await harness.extension.emit("agent_settled", { aborted: true }, context);
+	assert.equal(widgets.at(-1), undefined);
+	const countAfterSettle = widgets.length;
+	await harness.extension.emit("session_shutdown", {}, context);
+	assert.equal(widgets.length, countAfterSettle);
 });
 
 test("delayed recall excludes memories fully read while selection is pending without charging them", async (t) => {
