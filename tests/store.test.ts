@@ -18,6 +18,7 @@ import {
 	INDEX_CHAR_CAP,
 	INDEX_LINE_CAP,
 	isIndexFilename,
+	lintMemoryContent,
 	listOtherSessionIds,
 	memoryPathFromToolInput,
 	readIndex,
@@ -501,6 +502,59 @@ test("storage propagates sharing violations without retrying or losing concurren
 			assert.deepEqual(await readdir(root), ["fact.md"]);
 		});
 	}
+});
+
+test("atomicWriteIfBaseline detects equal-size changes with preserved or older timestamps", async (t) => {
+	const root = await createTempDirectory(t, "pi-memory-cas-time-");
+	const file = join(root, "fact.md");
+	await writeFile(file, "old");
+	await utimes(file, 100, 100);
+	const expected = await baseline(file);
+	await writeFile(file, "new");
+	for (const time of [100, 99]) {
+		await utimes(file, time, time);
+		await assert.rejects(
+			atomicWriteIfBaseline(file, expected, () => "stale"),
+			/modified since it was read/,
+		);
+		assert.equal(await readFile(file, "utf8"), "new");
+	}
+});
+
+test("lintMemoryContent recognizes descriptions with BOM or Windows line endings", () => {
+	for (const content of [
+		"\uFEFF---\ndescription: fact\n---\n",
+		"---\r\ndescription: fact\r\n---\r\n",
+		"---\rdescription: fact\r---\r",
+	]) {
+		assert.doesNotMatch(lintMemoryContent("fact.md", content).join("\n"), /no frontmatter description/);
+	}
+});
+
+test("failed recovery writes release the claim for immediate lock retry", async (t) => {
+	const root = await createTempDirectory(t, "pi-memory-recovery-");
+	const lock = join(root, "test.lock");
+	await writeFile(lock, "");
+	await utimes(lock, 100, 100);
+	const open = fs.open;
+	t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+		const handle = await open(...args);
+		if (args[0] === `${lock}.recover`)
+			t.mock.method(handle, "writeFile", async () => {
+				throw new Error("disk full");
+			});
+		return handle;
+	});
+	syncBuiltinESMExports();
+	try {
+		await assert.rejects(acquireLock(lock, 60000), /disk full/);
+	} finally {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	}
+	const release = await acquireLock(lock, 60000);
+	assert.ok(release);
+	await release();
 });
 
 test("atomicWriteIfBaseline rejects a changed file instead of losing the update", async (t) => {

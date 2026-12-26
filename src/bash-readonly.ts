@@ -41,7 +41,7 @@ interface ParsedOptions {
 interface NormalizedCommand {
 	argv: string[];
 	env: Record<string, string>;
-	redirects: { op: string; target: string; literal: boolean }[];
+	redirects: { op: string; target: string }[];
 	hasGlob: boolean;
 }
 
@@ -103,11 +103,6 @@ const SPECIAL_SHELL_VARIABLES = new Set([
 const DIRECT_COMMANDS = new Set([
 	"cal",
 	"uptime",
-	"cat",
-	"head",
-	"tail",
-	"wc",
-	"stat",
 	"strings",
 	"hexdump",
 	"od",
@@ -116,7 +111,6 @@ const DIRECT_COMMANDS = new Set([
 	"uname",
 	"free",
 	"df",
-	"du",
 	"locale",
 	"groups",
 	"nproc",
@@ -283,7 +277,7 @@ const PROCESS_COMMAND_OPTIONS: Readonly<Record<string, OptionSpec>> = {
 	},
 };
 
-const PATH_COMMAND_OPTIONS: Readonly<Record<string, OptionSpec>> = {
+const PATH_COMMAND_OPTIONS = {
 	base64: {
 		"-d": "none",
 		"-D": "none",
@@ -363,7 +357,7 @@ const PATH_COMMAND_OPTIONS: Readonly<Record<string, OptionSpec>> = {
 		"--help": "none",
 		"--version": "none",
 	},
-};
+} satisfies Record<string, OptionSpec>;
 
 const PS_OPTIONS: OptionSpec = {
 	"-e": "none",
@@ -1225,6 +1219,16 @@ const HASH_OPTIONS: OptionSpec = {
 	"--version": "none",
 };
 
+const STRICT_PATH_COMMANDS: Readonly<Record<string, { spec: OptionSpec; fileOptions?: string[] }>> = {
+	base64: { spec: PATH_COMMAND_OPTIONS.base64, fileOptions: ["-i", "--input"] },
+	tree: { spec: PATH_COMMAND_OPTIONS.tree, fileOptions: ["--gitfile", "--infofile"] },
+	sort: { spec: SORT_OPTIONS },
+	file: { spec: FILE_OPTIONS },
+	sha256sum: { spec: HASH_OPTIONS },
+	sha1sum: { spec: HASH_OPTIONS },
+	md5sum: { spec: HASH_OPTIONS },
+};
+
 const AKI_OPTIONS: OptionSpec = {
 	"-h": "none",
 	"--help": "none",
@@ -1426,11 +1430,28 @@ function normalizeTestCommand(node: Parser.SyntaxNode): NormalizedCommand | null
 	return { argv, env: {}, redirects: [], hasGlob: hasUnquotedGlob(node) };
 }
 
+function parseRedirect(child: Parser.SyntaxNode): NormalizedCommand["redirects"][number] | null {
+	const op =
+		child.children.find((part) => !part.isNamed)?.text ??
+		child.text.match(/^(?:\d*)(<<<?|>>?|<|>&|<&|&>>?)/)?.[1] ??
+		"";
+	const destination = child.childForFieldName("destination") ?? child.namedChildren.at(-1);
+	const target = destination ? staticValue(destination) : "";
+	return target === null ? null : { op, target };
+}
+
 function normalizeCommand(node: Parser.SyntaxNode): NormalizedCommand | null {
+	const redirects: NormalizedCommand["redirects"] = [];
 	const env: Record<string, string> = {};
 	const argv: string[] = [];
 	let previousEnd: number | undefined;
 	for (const child of node.namedChildren) {
+		if (child.type.endsWith("_redirect")) {
+			const redirect = parseRedirect(child);
+			if (!redirect) return null;
+			redirects.push(redirect);
+			continue;
+		}
 		if (child.type === "variable_assignment") {
 			const parsed = assignment(child);
 			if (!parsed) return null;
@@ -1447,10 +1468,10 @@ function normalizeCommand(node: Parser.SyntaxNode): NormalizedCommand | null {
 			if (/^(?:\\\n)+$/.test(gap)) argv[argv.length - 1] += value;
 			else argv.push(value);
 			previousEnd = child.endIndex;
-		}
+		} else return null;
 	}
 	if (argv.length === 0) return null;
-	return { argv, env, redirects: [], hasGlob: hasUnquotedGlob(node) };
+	return { argv, env, redirects, hasGlob: hasUnquotedGlob(node) };
 }
 
 /** Parse one literal command without assignments, redirects, or shell expansion. */
@@ -1470,6 +1491,8 @@ export function parseStaticBashCommand(command: string): string[] | null {
 }
 
 const UNSUPPORTED_SHELL_NODE_TYPES = new Set([
+	"declaration_command",
+	"unset_command",
 	"subshell",
 	"compound_statement",
 	"function_definition",
@@ -1494,14 +1517,9 @@ function collectCommands(root: Parser.SyntaxNode): NormalizedCommand[] | null {
 			const redirects = [...inheritedRedirects];
 			for (const child of node.namedChildren) {
 				if (!child.type.endsWith("_redirect")) continue;
-				const op =
-					child.children.find((part) => !part.isNamed)?.text ??
-					child.text.match(/^(?:\d*)(<<<?|>>?|<|>&|<&|&>>?)/)?.[1] ??
-					"";
-				const destination = child.childForFieldName("destination") ?? child.namedChildren.at(-1);
-				const target = destination ? staticValue(destination) : "";
-				if (target === null) return false;
-				redirects.push({ op, target, literal: true });
+				const redirect = parseRedirect(child);
+				if (!redirect) return false;
+				redirects.push(redirect);
 			}
 			const body =
 				node.childForFieldName("body") ?? node.namedChildren.find((child) => !child.type.endsWith("_redirect"));
@@ -1513,8 +1531,7 @@ function collectCommands(root: Parser.SyntaxNode): NormalizedCommand[] | null {
 			// Bash's internal shell state may be absent from process.env. Reject it
 			// explicitly, including array elements that can remap approved commands.
 			if (SPECIAL_SHELL_VARIABLES.has(parsed.name)) return false;
-			if (!SAFE_ENV.has(parsed.name) && Object.hasOwn(process.env, parsed.name)) return false;
-			return true;
+			return SAFE_ENV.has(parsed.name);
 		}
 		if (node.type === "test_command" || node.type === "command") {
 			const command = node.type === "test_command" ? normalizeTestCommand(node) : normalizeCommand(node);
@@ -1550,7 +1567,7 @@ function validValue(kind: ValueKind, value: string): boolean {
 function parseOptions(
 	args: string[],
 	spec: OptionSpec,
-	options?: { gitCounts?: boolean; stopAtPositional?: boolean },
+	options?: { stopAtPositional?: boolean },
 ): ParsedOptions | null {
 	const positionals: string[] = [];
 	const occurrences = new Map<string, string[]>();
@@ -1565,10 +1582,6 @@ function parseOptions(
 		if (!parsing || arg === "-" || !arg.startsWith("-")) {
 			positionals.push(arg);
 			if (options?.stopAtPositional) parsing = false;
-			continue;
-		}
-		if (options?.gitCounts && /^-\d+$/.test(arg)) {
-			record("-n", arg.slice(1));
 			continue;
 		}
 		if (arg.startsWith("--")) {
@@ -1835,14 +1848,35 @@ const PASSIVE_GIT_SUBCOMMANDS = new Set([
 	"ls-tree",
 ]);
 
-function gitResult(ok: boolean): { ok: boolean; positionals: string[]; paths: BashPathIntent[] } {
-	return { ok, positionals: [], paths: [] };
+function gitGrepUsesPager(argv: string[]): boolean {
+	for (let index = 2; index < argv.length; index++) {
+		const value = argv[index] ?? "";
+		if (value === "--") break;
+		if (value.startsWith("--")) {
+			if (
+				["--max-depth", "--threads", "--after-context", "--before-context", "--context", "--max-count"].includes(value)
+			)
+				index++;
+			continue;
+		}
+		if (!value.startsWith("-")) continue;
+		for (let i = 1; i < value.length; i++) {
+			const option = value.charAt(i);
+			if (option === "O") return true;
+			if ("efABCm".includes(option)) {
+				if (i === value.length - 1) index++;
+				break;
+			}
+		}
+	}
+	return false;
 }
 
-function classifyGit(argv: string[]): { ok: boolean; positionals: string[]; paths: BashPathIntent[] } {
+function classifyGit(argv: string[]): BashPathIntent[] | null {
 	const sub = argv[1];
 	if (
 		!sub ||
+		(sub === "grep" && gitGrepUsesPager(argv)) ||
 		argv
 			.slice(1)
 			.some(
@@ -1858,14 +1892,15 @@ function classifyGit(argv: string[]): { ok: boolean; positionals: string[]; path
 					/signature/i.test(value),
 			)
 	)
-		return gitResult(false);
+		return null;
 	if (PASSIVE_GIT_SUBCOMMANDS.has(sub)) {
 		const paths: BashPathIntent[] = [];
 		for (let index = 2; index < argv.length; index++) {
 			const value = argv[index] ?? "";
-			if (["-O", "--order-file", "--exclude-from"].includes(value)) {
+			if (value === "--") break;
+			if ((value === "-O" && sub !== "grep") || ["--order-file", "--exclude-from"].includes(value)) {
 				const operand = argv[++index];
-				if (!operand) return gitResult(false);
+				if (!operand) return null;
 				paths.push(path(operand, "option"));
 			} else if (value.startsWith("--order-file=") || value.startsWith("--exclude-from="))
 				paths.push(path(value.slice(value.indexOf("=") + 1), "option"));
@@ -1879,7 +1914,7 @@ function classifyGit(argv: string[]): { ok: boolean; positionals: string[]; path
 			const noIndexOperands = argv.slice(2).filter((value) => !value.startsWith("-"));
 			paths.push(...noIndexOperands.slice(1).map((value) => path(value, "argument")));
 		} else paths.push(...values.map((value) => path(value, "argument")));
-		return { ok: true, positionals: values, paths };
+		return paths;
 	}
 	if (sub === "config" && argv[2] === "--get") {
 		const parsed = parseOptions(argv.slice(3), {
@@ -1900,17 +1935,17 @@ function classifyGit(argv: string[]): { ok: boolean; positionals: string[]; path
 			"--show-origin": "none",
 			"--show-scope": "none",
 		});
-		return gitResult(!!parsed && parsed.positionals.length === 1);
+		return parsed && parsed.positionals.length === 1 ? [] : null;
 	}
 	if (sub === "remote") {
 		if (argv[2] === "show")
-			return gitResult(argv.includes("-n") && argv.filter((value) => !value.startsWith("-")).length === 4);
-		return gitResult(argv.slice(2).every((value) => value === "-v" || value === "--verbose"));
+			return argv.includes("-n") && argv.filter((value) => !value.startsWith("-")).length === 4 ? [] : null;
+		return argv.slice(2).every((value) => value === "-v" || value === "--verbose") ? [] : null;
 	}
 	if (sub === "reflog")
-		return gitResult(!argv.slice(2).some((value) => ["expire", "delete", "drop", "write"].includes(value)));
-	if (sub === "stash") return gitResult(argv[2] === "list" || argv[2] === "show");
-	if (sub === "worktree") return gitResult(argv[2] === "list");
+		return !argv.slice(2).some((value) => ["expire", "delete", "drop", "write"].includes(value)) ? [] : null;
+	if (sub === "stash") return argv[2] === "list" || argv[2] === "show" ? [] : null;
+	if (sub === "worktree") return argv[2] === "list" ? [] : null;
 	if (sub === "tag" || sub === "branch") {
 		const shared: OptionSpec = {
 			"-l": "none",
@@ -1946,16 +1981,16 @@ function classifyGit(argv: string[]): { ok: boolean; positionals: string[]; path
 						"--show-current": "none",
 					},
 		);
-		if (!parsed) return gitResult(false);
+		if (!parsed) return null;
 		const lists = parsed.occurrences.has("-l") || parsed.occurrences.has("--list");
 		const merged = parsed.occurrences.has("--merged") || parsed.occurrences.has("--no-merged");
 		const unsafeFormat = optionValues(parsed, ["--format", "--sort"]).some(
 			(value) => value.includes("%") || value.includes("$") || value.includes("`"),
 		);
-		return gitResult(!unsafeFormat && (parsed.positionals.length === 0 || lists || (sub === "branch" && merged)));
+		return !unsafeFormat && (parsed.positionals.length === 0 || lists || (sub === "branch" && merged)) ? [] : null;
 	}
 	if (sub === "ls-remote") {
-		if (argv.some((value) => value.startsWith("--server-option") || value === "-o")) return gitResult(false);
+		if (argv.some((value) => value.startsWith("--server-option") || value === "-o")) return null;
 		const parsed = parseOptions(argv.slice(2), {
 			"--branches": "none",
 			"-b": "none",
@@ -1971,9 +2006,9 @@ function classifyGit(argv: string[]): { ok: boolean; positionals: string[]; path
 			"--symref": "none",
 			"--sort": "string",
 		});
-		return gitResult(!!parsed && parsed.positionals.length === 0);
+		return parsed && parsed.positionals.length === 0 ? [] : null;
 	}
-	return gitResult(false);
+	return null;
 }
 
 function classifyCommand(command: NormalizedCommand, platform: NodeJS.Platform): BashCommandInfo | null {
@@ -2083,20 +2118,18 @@ function classifyCommand(command: NormalizedCommand, platform: NodeJS.Platform):
 	}
 	if (name === "lsof") {
 		const parsed = parseOptions(args, LSOF_OPTIONS);
+		const hasHostAfterAt = (value: string) =>
+			value.includes("@") && /[a-zA-Z]/.test(value.slice(value.indexOf("@") + 1).split(":")[0] ?? "");
 		if (
 			!parsed ||
-			args.some(
-				(value, index) =>
+			args.some((value, index) => {
+				const next = args[index + 1] ?? "";
+				return (
 					value.startsWith("+m") ||
-					(/^-[a-zA-Z]*i\S*@/.test(value) &&
-						/[a-zA-Z]/.test(value.slice(value.indexOf("@") + 1).split(":")[0] ?? "")) ||
-					(/^-[a-zA-Z]*i$/.test(value) &&
-						((args[index + 1] ?? "").includes("~") ||
-							((args[index + 1] ?? "").includes("@") &&
-								/[a-zA-Z]/.test(
-									(args[index + 1] ?? "").slice((args[index + 1] ?? "").indexOf("@") + 1).split(":")[0] ?? "",
-								)))),
-			)
+					(/^-[a-zA-Z]*i\S*@/.test(value) && hasHostAfterAt(value)) ||
+					(/^-[a-zA-Z]*i$/.test(value) && (next.includes("~") || hasHostAfterAt(next)))
+				);
+			})
 		)
 			return null;
 		intents.push(...optionValues(parsed, ["-A"]).map((value) => path(value, "option")));
@@ -2112,15 +2145,13 @@ function classifyCommand(command: NormalizedCommand, platform: NodeJS.Platform):
 			return null;
 		return info;
 	}
-	if (name === "base64" || name === "tree") {
-		const commandOptions = PATH_COMMAND_OPTIONS[name];
-		if (!commandOptions) return null;
-		const parsed = parseOptions(args, commandOptions);
+	const strictPath = STRICT_PATH_COMMANDS[name];
+	if (strictPath) {
+		const parsed = parseOptions(args, strictPath.spec);
 		if (!parsed) return null;
 		intents.push(...parsed.positionals.map((value) => path(value, "argument")));
-		if (name === "base64")
-			intents.push(...optionValues(parsed, ["-i", "--input"]).map((value) => path(value, "option")));
-		else intents.push(...optionValues(parsed, ["--gitfile", "--infofile"]).map((value) => path(value, "option")));
+		if (strictPath.fileOptions)
+			intents.push(...optionValues(parsed, strictPath.fileOptions).map((value) => path(value, "option")));
 		return info;
 	}
 	if (name === "fd" || name === "fdfind") {
@@ -2241,7 +2272,7 @@ function classifyCommand(command: NormalizedCommand, platform: NodeJS.Platform):
 				intents.push(path(operand, "option"));
 			}
 		}
-		return { ...info, hasGlob: command.hasGlob };
+		return info;
 	}
 	if (["grep", "egrep", "fgrep", "rg"].includes(name)) {
 		const parsed = parseOptions(args, name === "rg" ? RG_OPTIONS : GREP_OPTIONS);
@@ -2256,12 +2287,6 @@ function classifyCommand(command: NormalizedCommand, platform: NodeJS.Platform):
 		intents.push(...optionValues(parsed, ["-f", "--file", "--exclude-from"]).map((value) => path(value, "option")));
 		return info;
 	}
-	if (name === "sort" || name === "file") {
-		const parsed = parseOptions(args, name === "sort" ? SORT_OPTIONS : FILE_OPTIONS);
-		if (!parsed) return null;
-		intents.push(...parsed.positionals.map((value) => path(value, "argument")));
-		return info;
-	}
 	if (name === "sed") {
 		const parsed = parseOptions(args, SED_OPTIONS);
 		if (!parsed) return null;
@@ -2272,12 +2297,6 @@ function classifyCommand(command: NormalizedCommand, platform: NodeJS.Platform):
 		const files = scripts.length > 0 ? parsed.positionals : parsed.positionals.slice(1);
 		if (!safeSedScripts(effectiveScripts, parsed, quiet, files.length > 0)) return null;
 		intents.push(...files.map((value) => path(value, "argument")));
-		return info;
-	}
-	if (["sha256sum", "sha1sum", "md5sum"].includes(name)) {
-		const parsed = parseOptions(args, HASH_OPTIONS);
-		if (!parsed) return null;
-		intents.push(...parsed.positionals.map((value) => path(value, "argument")));
 		return info;
 	}
 	if (name === "uniq") {
@@ -2308,14 +2327,22 @@ function classifyCommand(command: NormalizedCommand, platform: NodeJS.Platform):
 		return info;
 	}
 	if (name === "jq") {
-		if (
-			args.some((value) =>
-				["-f", "-L", "--from-file", "--rawfile", "--slurpfile", "--run-tests", "--library-path"].some(
+		for (let index = 0; index < args.length; index++) {
+			const value = args[index] ?? "";
+			if (value === "--") break;
+			// A literal "--" consumed as an argument does not end option parsing.
+			if (value === "--arg" || value === "--argjson") {
+				index += 2;
+				continue;
+			}
+			if (
+				/^-(?!-).*[fL]/s.test(value) ||
+				["--argfile", "--from-file", "--rawfile", "--slurpfile", "--run-tests", "--library-path"].some(
 					(option) => value === option || value.startsWith(`${option}=`),
-				),
+				)
 			)
-		)
-			return null;
+				return null;
+		}
 		if (args.some((value) => /\b(?:env|include|import)\b|\$ENV/.test(value))) return null;
 		const positionals = args.filter((value) => !value.startsWith("-"));
 		intents.push(...positionals.slice(1).map((value) => path(value, "argument")));
@@ -2336,9 +2363,9 @@ function classifyCommand(command: NormalizedCommand, platform: NodeJS.Platform):
 		return info;
 	}
 	if (name === "git") {
-		const git = classifyGit(argv);
-		if (!git.ok) return null;
-		intents.push(...git.paths);
+		const gitPaths = classifyGit(argv);
+		if (!gitPaths) return null;
+		intents.push(...gitPaths);
 		return info;
 	}
 	if (name === "gh") {
@@ -2403,12 +2430,30 @@ function classifyCommand(command: NormalizedCommand, platform: NodeJS.Platform):
 	}
 	if (name === "xargs") {
 		if (platform === "win32") return null;
+		// GNU --replace takes an optional attached value. A following word is the command.
+		if (args.includes("--replace")) return null;
 		const parsed = parseOptions(args, XARGS_OPTIONS, { stopAtPositional: true });
 		if (parsed?.positionals.length === 0) return info;
 		const target = parsed?.positionals[0];
 		if (!target) return null;
-		const replacement = optionValues(parsed, ["-I", "--replace"])[0];
-		if (replacement && target.includes(replacement)) return null;
+		// Only allow utilities whose positional operands cannot execute code or write files.
+		if (
+			!["echo", "printf", "cat", "head", "tail", "wc", "stat", "ls", "sha256sum", "sha1sum", "md5sum", "sort"].includes(
+				target,
+			)
+		)
+			return null;
+		const replacements = optionValues(parsed, ["-I", "--replace"]);
+		if (replacements.length > 1) return null;
+		const replacement = replacements[0];
+		const separator = parsed.positionals.indexOf("--");
+		if (
+			replacement &&
+			(separator < 0 || parsed.positionals.slice(0, separator + 1).some((arg) => arg.includes(replacement)))
+		)
+			return null;
+		// sort can open an output file. Require an unambiguous end of options.
+		if (target === "sort" && separator !== 1) return null;
 		// Validate the nested command and fixed operands before execution. Native
 		// xargs expands stdin later; there is no runtime path rewriting or runner.
 		const nested = classifyCommand({ argv: parsed.positionals, env: {}, redirects: [], hasGlob: false }, platform);
@@ -2418,14 +2463,6 @@ function classifyCommand(command: NormalizedCommand, platform: NodeJS.Platform):
 			const format = args[args[0] === "--" ? 1 : 0];
 			if (!safePrintf(args, true) || (replacement && format?.includes(replacement))) return null;
 		}
-		// Unknown input must not introduce options that execute programs or write.
-		if (
-			["rg", "sort", "file", "jq", "awk", "sed", "find", "fd", "git", "gh", "docker", "date", "xargs"].includes(
-				nested.name,
-			) &&
-			!nested.argv.includes("--")
-		)
-			return null;
 		intents.push(...nested.pathIntents.filter((intent) => !replacement || !intent.value.includes(replacement)));
 		if (nested.workingDirectoryIntents?.length) info.workingDirectoryIntents = nested.workingDirectoryIntents;
 		return info;

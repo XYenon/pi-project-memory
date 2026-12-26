@@ -14,7 +14,7 @@ import {
 	stat,
 	utimes,
 } from "node:fs/promises";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import fg from "fast-glob";
 import YAML from "yaml";
@@ -66,20 +66,27 @@ export function truncateIndex(raw: string): string {
 	return `${visible}\n\n> WARNING: MEMORY.md was truncated (${originalLines} lines, ${originalChars} characters). Keep the index below ${INDEX_LINE_CAP} lines and approximately 25KB.`;
 }
 
-export async function readRegularFileNoFollow(filePath: string): Promise<string> {
+async function readStableUtf8NoFollow(
+	filePath: string,
+	notRegularMessage = `Not a regular file: ${filePath}`,
+	changedMessage = `File changed while it was read: ${filePath}`,
+): Promise<{ content: string; stat: Stats }> {
 	await rejectReparsePathAncestor(filePath);
 	const handle = await open(filePath, NO_FOLLOW_READ);
 	try {
 		const before = await handle.stat();
-		if (!before.isFile()) throw new Error(`Not a regular file: ${filePath}`);
+		if (!before.isFile()) throw new Error(notRegularMessage);
 		const content = await handle.readFile({ encoding: "utf8" });
 		const after = await handle.stat();
-		if (before.mtimeMs !== after.mtimeMs || before.size !== after.size)
-			throw new Error(`File changed while it was read: ${filePath}`);
-		return content;
+		if (before.mtimeMs !== after.mtimeMs || before.size !== after.size) throw new Error(changedMessage);
+		return { content, stat: after };
 	} finally {
 		await handle.close();
 	}
+}
+
+export async function readRegularFileNoFollow(filePath: string): Promise<string> {
+	return (await readStableUtf8NoFollow(filePath)).content;
 }
 
 /** Match the platform's index-name casing rules. */
@@ -129,19 +136,24 @@ export async function backfillIndex(memoryDir: string): Promise<boolean> {
 	return publishFile(join(await realpath(memoryDir), INDEX_FILE), content, undefined, true);
 }
 
-export async function readIndex(memoryDir: string): Promise<string> {
-	// Optional prompt-index boundary, matching Claude's XNe/BJn loaders: an
-	// unreadable index or failed backfill omits index context for this request.
-	// Reads follow local private memory symlinks; lock readers remain no-follow.
+export async function readExistingIndex(memoryDir: string): Promise<string | undefined> {
 	const indexPath = join(memoryDir, INDEX_FILE);
 	try {
 		return truncateIndex(await readFile(indexPath, "utf8"));
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") return "";
+		return (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : "";
 	}
+}
+
+export async function readIndex(memoryDir: string): Promise<string> {
+	// Optional prompt-index boundary, matching Claude's XNe/BJn loaders: an
+	// unreadable index or failed backfill omits index context for this request.
+	// Reads follow local private memory symlinks; lock readers remain no-follow.
+	const existing = await readExistingIndex(memoryDir);
+	if (existing !== undefined) return existing;
 	try {
 		await backfillIndex(memoryDir);
-		return truncateIndex(await readFile(indexPath, "utf8"));
+		return truncateIndex(await readFile(join(memoryDir, INDEX_FILE), "utf8"));
 	} catch {
 		return "";
 	}
@@ -152,6 +164,7 @@ function objectOrEmpty(value: unknown): Record<string, unknown> {
 }
 
 function parseFrontmatter(head: string): { metadata: Record<string, unknown>; body: string } {
+	head = head.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
 	if (!head.startsWith("---\n")) return { metadata: {}, body: head };
 	const closing = /\n---(?:\n|$)/.exec(head.slice(4));
 	if (!closing) return { metadata: {}, body: head };
@@ -189,8 +202,6 @@ function descriptionFallback(body: string): string {
 	return (first?.replace(/^#{1,6}\s+/, "") ?? "").slice(0, 120);
 }
 
-const RESERVED_MEMORY_DIRECTORIES = new Set<string>(VCS_METADATA_DIRECTORIES);
-
 async function scanTopicsInternal(
 	memoryDir: string,
 	limit: number,
@@ -205,10 +216,7 @@ async function scanTopicsInternal(
 		caseSensitiveMatch: process.platform !== "win32",
 	});
 	const filenames = relativePaths.filter(
-		(path) =>
-			!isMemoryIndexPath(path) &&
-			includeFilename(path) &&
-			!path.split("/").some((part) => RESERVED_MEMORY_DIRECTORIES.has(part.toLowerCase())),
+		(path) => !isMemoryIndexPath(path) && includeFilename(path) && !containsVcsMetadataSegment(path),
 	);
 	const topics: MemoryTopic[] = [];
 	for (let offset = 0; offset < filenames.length; offset += TOPIC_SCAN_CONCURRENCY) {
@@ -227,10 +235,7 @@ async function scanTopicsInternal(
 					const head = buffer
 						.subarray(0, bytesRead)
 						.toString("utf8")
-						.replace(/^\uFEFF/, "")
-						.replace(/\r\n?/g, "\n")
-						.split("\n")
-						.slice(0, 30)
+						.split(/\r\n?|\n/, 30)
 						.join("\n");
 					const { metadata, body } = parseFrontmatter(head);
 					const nestedMetadata = objectOrEmpty(metadata.metadata);
@@ -382,22 +387,15 @@ export function lintMemoryContent(
 }
 
 async function fileSnapshot(filePath: string): Promise<{ content: string; baseline: ReadBaseline }> {
-	await rejectReparsePathAncestor(filePath);
-	const handle = await open(filePath, NO_FOLLOW_READ);
-	try {
-		const before = await handle.stat();
-		if (!before.isFile()) throw new Error(`Not a regular file: ${filePath}`);
-		const content = await handle.readFile({ encoding: "utf8" });
-		const after = await handle.stat();
-		if (before.mtimeMs !== after.mtimeMs || before.size !== after.size)
-			throw new Error(`File changed while it was read: ${filePath}. Read it again before editing.`);
-		return {
-			content,
-			baseline: { hash: sha256(content), mtimeMs: after.mtimeMs, size: after.size },
-		};
-	} finally {
-		await handle.close();
-	}
+	const { content, stat: after } = await readStableUtf8NoFollow(
+		filePath,
+		`Not a regular file: ${filePath}`,
+		`File changed while it was read: ${filePath}. Read it again before editing.`,
+	);
+	return {
+		content,
+		baseline: { hash: sha256(content), mtimeMs: after.mtimeMs, size: after.size },
+	};
 }
 
 export async function baseline(filePath: string): Promise<ReadBaseline> {
@@ -412,7 +410,7 @@ export function sameBaseline(left: ReadBaseline, right: ReadBaseline): boolean {
 
 function baselineChanged(current: ReadBaseline | null, expected: ReadBaseline | null): boolean {
 	if (current === null || expected === null) return current !== expected;
-	return Math.floor(current.mtimeMs) > expected.mtimeMs && !sameBaseline(current, expected);
+	return !sameBaseline(current, expected);
 }
 
 async function publishFile(
@@ -498,35 +496,30 @@ function dreamStateFile(paths: ProjectPaths): string {
 }
 
 async function readStateFile(filePath: string): Promise<ProjectMemoryState | undefined> {
-	let handle: Awaited<ReturnType<typeof open>>;
+	let raw: string;
 	try {
-		await rejectReparsePathAncestor(filePath);
-		handle = await open(filePath, NO_FOLLOW_READ);
+		raw = (
+			await readStableUtf8NoFollow(
+				filePath,
+				`Dream state is not a regular file: ${filePath}`,
+				`Dream state changed while it was read: ${filePath}`,
+			)
+		).content;
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 		throw error;
 	}
 	try {
-		const before = await handle.stat();
-		if (!before.isFile()) throw new Error(`Dream state is not a regular file: ${filePath}`);
-		const raw = await handle.readFile("utf8");
-		const after = await handle.stat();
-		if (before.mtimeMs !== after.mtimeMs || before.size !== after.size)
-			throw new Error(`Dream state changed while it was read: ${filePath}`);
-		try {
-			const parsed: unknown = JSON.parse(raw);
-			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid shape");
-			const record = parsed as Record<string, unknown>;
-			if (record.schemaVersion !== undefined && record.schemaVersion !== 1) throw new Error("unsupported schema");
-			const value = record.lastDreamAt ?? record.lastSuccessfulDreamAt;
-			if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error("invalid timestamp");
-			return { schemaVersion: 1, lastDreamAt: value };
-		} catch (error) {
-			// Invalid or newer state cannot safely establish cadence or be overwritten.
-			throw new Error(`Invalid dream state at ${filePath}`, { cause: error });
-		}
-	} finally {
-		await handle.close();
+		const parsed: unknown = JSON.parse(raw);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid shape");
+		const record = parsed as Record<string, unknown>;
+		if (record.schemaVersion !== undefined && record.schemaVersion !== 1) throw new Error("unsupported schema");
+		const value = record.lastDreamAt ?? record.lastSuccessfulDreamAt;
+		if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error("invalid timestamp");
+		return { schemaVersion: 1, lastDreamAt: value };
+	} catch (error) {
+		// Invalid or newer state cannot safely establish cadence or be overwritten.
+		throw new Error(`Invalid dream state at ${filePath}`, { cause: error });
 	}
 }
 
@@ -764,6 +757,7 @@ export async function acquireLock(lockFile: string, staleMs: number): Promise<Lo
 		await recovery.writeFile(JSON.stringify(owner));
 	} catch (error) {
 		await recovery?.close().catch(() => {});
+		if (recovery) await rm(recoveryFile, { force: true }).catch(() => {});
 		if ((error as NodeJS.ErrnoException).code === "EEXIST") return null;
 		throw error;
 	}
@@ -926,6 +920,33 @@ export function topicCatalog(topics: MemoryTopic[]): string {
 		.join("\n");
 }
 
+const PROTECTED_MEMORY_DIRECTORIES = new Set([
+	...VCS_METADATA_DIRECTORIES,
+	".claude",
+	".cargo",
+	".devcontainer",
+	".githooks",
+	".husky",
+	".idea",
+	".mvn",
+	".vscode",
+	".yarn",
+	"agents",
+	"commands",
+	"config",
+	"head",
+	"hooks",
+	"node_modules",
+	"objects",
+	"refs",
+	"skills",
+]);
+
+export function assertDeletableMemoryPath(relativePath: string, separator: string): void {
+	if (relativePath.split(separator).some((segment) => PROTECTED_MEMORY_DIRECTORIES.has(segment.toLowerCase())))
+		throw new Error("rm cannot delete from a protected memory subdirectory");
+}
+
 export async function safeDeleteMemoryFile(
 	memoryDir: string,
 	filePath: string,
@@ -935,6 +956,7 @@ export async function safeDeleteMemoryFile(
 ): Promise<void> {
 	const [canonicalRoot, canonicalParent] = await Promise.all([realpath(memoryDir), realpath(dirname(filePath))]);
 	const canonicalFile = join(canonicalParent, basename(filePath));
+	assertDeletableMemoryPath(relative(canonicalRoot, canonicalParent), sep);
 	if (!isContainedPath(canonicalRoot, canonicalFile) || !isMarkdownPath(canonicalFile))
 		throw new Error(
 			`delete target is outside memory or is not ${process.platform === "win32" ? "a .md file" : "lowercase .md"}`,

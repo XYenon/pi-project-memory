@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readdirSync } from "node:fs";
 import { mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
@@ -14,6 +15,36 @@ import { createToolWorkspace, skipOnWindows } from "./helpers.ts";
 function toolMap(tools: ReturnType<typeof createChildTools>) {
 	return new Map(tools.map((tool) => [tool.name, tool]));
 }
+
+test("stale bash runs remove native output spills", async (t) => {
+	const env = await createToolWorkspace(t, "pi-memory-bash-spill-");
+	const shell = await probeShell();
+	if (!shell.available && !process.env.CI) return t.skip("Git Bash is unavailable");
+	const temp = join(env.root, "temp");
+	await mkdir(temp);
+	const key = process.platform === "win32" ? "TEMP" : "TMPDIR";
+	const previous = process.env[key];
+	process.env[key] = temp;
+	t.after(() => {
+		if (previous === undefined) delete process.env[key];
+		else process.env[key] = previous;
+	});
+	await writeFile(join(env.projectRoot, "large.txt"), "line\n".repeat(20000));
+	const tools = toolMap(
+		createChildTools({
+			...env,
+			mode: "extractor",
+			cwd: env.projectRoot,
+			scratchDir: env.root,
+			shell,
+			isCurrentGeneration: () => !readdirSync(temp).some((name) => name.startsWith("pi-bash-")),
+			touchedPaths: new Set(),
+		}),
+	);
+	const result = await tools.get("bash")!.execute("spill", { command: "cat large.txt" });
+	assert.match(JSON.stringify(result.content), /stale/);
+	assert.deepEqual(readdirSync(temp), []);
+});
 
 test("background bash executes with the default shell probe", async (t) => {
 	const { root, memoryDir, projectRoot, locksDir } = await createToolWorkspace(t, "pi-memory-probed-shell-");
@@ -679,6 +710,45 @@ test("restricted Bash rejects command remapping before executing it", async (t) 
 		assert.equal(await readFile(target, "utf8"), "keep this project file\n");
 	}
 });
+
+for (const targetName of ["hooks/keep.md", "private.txt", ".git/keep.md", ".git/new.md"]) {
+	test(`memory aliases cannot mutate ${targetName}`, async (t) => {
+		const env = await createToolWorkspace(t, "pi-memory-alias-");
+		const tools = toolMap(
+			createChildTools({
+				...env,
+				mode: "extractor",
+				cwd: env.projectRoot,
+				isCurrentGeneration: () => true,
+				touchedPaths: new Set(),
+			}),
+		);
+		const target = join(env.memoryDir, targetName);
+		const alias = join(env.memoryDir, "alias");
+		const path = join(alias, targetName.split("/")[1] ?? "note.md");
+		const creating = targetName === ".git/new.md";
+		const deleting = targetName.startsWith("hooks/");
+		if (creating || deleting) {
+			const directory = join(env.memoryDir, creating ? ".git" : "hooks");
+			await mkdir(directory);
+			await symlink(directory, alias, "junction");
+		} else {
+			await mkdir(alias);
+			if (targetName.startsWith(".git/")) await mkdir(join(env.memoryDir, ".git"));
+			await symlink(target, path);
+		}
+		if (!creating) {
+			await writeFile(target, "keep\n");
+			assert.notEqual((await tools.get("read")!.execute("read", { path })).isError, true);
+		}
+		const result = deleting
+			? await tools.get("bash")!.execute("delete", { command: `rm '${path}'` })
+			: await tools.get("write")!.execute("write", { path, content: "changed\n" });
+		assert.equal(result.isError, true);
+		if (creating) await assert.rejects(readFile(target), { code: "ENOENT" });
+		else assert.equal(await readFile(target, "utf8"), "keep\n");
+	});
+}
 
 test("reads can follow symlinks while writes stay contained and rm needs no read baseline", async (t) => {
 	const { root, memoryDir, projectRoot, locksDir } = await createToolWorkspace(t, "pi-memory-native-delete-");

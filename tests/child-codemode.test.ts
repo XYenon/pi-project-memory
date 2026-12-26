@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import fs, { readFile, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { Context } from "@earendil-works/pi-ai";
@@ -206,6 +207,46 @@ test("codemode output spill remains readable during the task and is cleaned up a
 		isCurrentGeneration: () => true,
 	});
 	await assert.rejects(readFile(spilled));
+});
+
+test("a parent abort prevents publication of a staged nested codemode write", async (t) => {
+	const { faux, ctx, paths } = await workspace(t);
+	const controller = new AbortController();
+	// Keep the sandbox's own cancellation listener from forwarding the abort.
+	controller.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+	const target = join(paths.memoryDir, "pending.md");
+	const open = fs.open;
+	t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+		const handle = await open(...args);
+		if (String(args[0]).includes(".pending.md.") && String(args[0]).endsWith(".tmp")) controller.abort();
+		return handle;
+	});
+	syncBuiltinESMExports();
+	t.after(() => {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	});
+	faux.setResponses([
+		fauxAssistantMessage(
+			fauxToolCall("codemode", {
+				code: `await tools.write({path: ${JSON.stringify(target)}, content: "pending"});`,
+			}),
+		),
+	]);
+	const result = await runChildAgent({
+		role: "extractor",
+		prompt: "save",
+		sourceMessages: [],
+		systemPrompt: "system",
+		config: DEFAULT_CONFIG,
+		paths,
+		ctx,
+		codemode: { mode: "only" },
+		signal: controller.signal,
+		isCurrentGeneration: () => true,
+	});
+	assert.equal(result.stopReason, "aborted");
+	await assert.rejects(readFile(target), { code: "ENOENT" });
 });
 
 test("aborting a script preserves completed memory writes and stops later calls", async (t) => {

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { join } from "node:path";
+import { writeFile } from "node:fs/promises";
+import { join, win32 } from "node:path";
 import test from "node:test";
 import { isGitBashVersion, probeShell, type ShellAvailability, shellStatusLine } from "../src/shell.ts";
+import { createTempDirectory, shellPath, skipBlockOnWindows } from "./helpers.ts";
 
 const GIT_BASH = "MINGW64_NT-10.0-26300";
 const WSL = "Linux";
@@ -34,7 +36,7 @@ function fakeProbe(options: {
 
 test("probe follows Git for Windows locations in order and validates each candidate", async () => {
 	const system = "C:\\Program Files\\Git\\bin\\bash.exe";
-	const local = join("C:\\Users\\test\\AppData\\Local", "Programs", "Git", "bin", "bash.exe");
+	const local = win32.join("C:\\Users\\test\\AppData\\Local", "Programs", "Git", "bin", "bash.exe");
 	const { result, validated, whereCalls } = fakeProbe({
 		sources: { [system]: "Linux", [local]: GIT_BASH },
 		where: ["C:\\Windows\\System32\\bash.exe"],
@@ -42,6 +44,27 @@ test("probe follows Git for Windows locations in order and validates each candid
 	assert.deepEqual(await result, { available: true, path: local });
 	assert.deepEqual(validated, [system, local]);
 	assert.deepEqual(whereCalls, []);
+});
+
+test("default Windows lookup searches PATH only and validates with the shell's sibling tools", async (t) => {
+	if (skipBlockOnWindows(t, "uses POSIX executables to simulate Windows tools")) return;
+	const root = await createTempDirectory(t, "pi-probe-");
+	const candidate = join(root, "bash.exe");
+	await writeFile(join(root, "where"), `#!${shellPath}\n[ "$1" = '$PATH:bash.exe' ] && echo '${candidate}'\n`, {
+		mode: 0o700,
+	});
+	await writeFile(candidate, `#!${shellPath}\n[ "\${Path:-$PATH}" = '${root};previous' ] && echo MSYS_NT\n`, {
+		mode: 0o700,
+	});
+	const exists = async (path: string) => path === candidate;
+	assert.deepEqual(
+		await probeShell({ platform: "win32", env: { PATH: root }, exists, validate: async () => GIT_BASH }),
+		{ available: true, path: candidate },
+	);
+	assert.deepEqual(await probeShell({ platform: "win32", env: { Path: "previous" }, exists, shellPath: candidate }), {
+		available: true,
+		path: candidate,
+	});
 });
 
 test("probe falls through to where bash.exe and accepts an MSYS install", async () => {

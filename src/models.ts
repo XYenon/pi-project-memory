@@ -94,75 +94,72 @@ function object(value: unknown): Record<string, unknown> | undefined {
 export function applySelectorOutputSchema(payload: unknown, model: Model<Api>): unknown {
 	const source = object(payload);
 	if (!source) return payload;
-	if (model.api === "anthropic-messages") {
-		const existingBetas = Array.isArray(source.betas)
-			? source.betas.filter((value): value is string => typeof value === "string")
-			: [];
-		return {
-			...source,
-			betas: [...new Set([...existingBetas, "structured-outputs-2025-12-15"])],
-			output_config: {
-				...object(source.output_config),
-				format: { type: "json_schema", schema: SELECTOR_OUTPUT_SCHEMA },
-			},
-		};
-	}
-	if (
-		model.api === "openai-responses" ||
-		model.api === "openai-codex-responses" ||
-		model.api === "azure-openai-responses"
-	) {
-		return {
-			...source,
-			text: {
-				...object(source.text),
-				format: { type: "json_schema", name: "memory_selector", strict: true, schema: SELECTOR_OUTPUT_SCHEMA },
-			},
-		};
-	}
-	if (model.api === "openai-completions") {
-		return {
-			...source,
-			response_format: {
-				type: "json_schema",
-				json_schema: { name: "memory_selector", strict: true, schema: SELECTOR_OUTPUT_SCHEMA },
-			},
-		};
-	}
-	if (model.api === "google-generative-ai" || model.api === "google-vertex") {
-		return {
-			...source,
-			config: {
-				...object(source.config),
-				responseMimeType: "application/json",
-				responseJsonSchema: SELECTOR_OUTPUT_SCHEMA,
-			},
-		};
-	}
-	if (model.api === "mistral-conversations") {
-		return {
-			...source,
-			responseFormat: {
-				type: "json_schema",
-				jsonSchema: { name: "memory_selector", strict: true, schemaDefinition: SELECTOR_OUTPUT_SCHEMA },
-			},
-		};
-	}
-	if (model.api === "bedrock-converse-stream") {
-		return {
-			...source,
-			outputConfig: {
-				...object(source.outputConfig),
-				textFormat: {
-					type: "json_schema",
-					structure: { jsonSchema: { name: "memory_selector", schema: JSON.stringify(SELECTOR_OUTPUT_SCHEMA) } },
+	switch (model.api) {
+		case "anthropic-messages": {
+			const existingBetas = Array.isArray(source.betas)
+				? source.betas.filter((value): value is string => typeof value === "string")
+				: [];
+			return {
+				...source,
+				betas: [...new Set([...existingBetas, "structured-outputs-2025-12-15"])],
+				output_config: {
+					...object(source.output_config),
+					format: { type: "json_schema", schema: SELECTOR_OUTPUT_SCHEMA },
 				},
-			},
-		};
+			};
+		}
+		case "openai-responses":
+		case "openai-codex-responses":
+		case "azure-openai-responses":
+			return {
+				...source,
+				text: {
+					...object(source.text),
+					format: { type: "json_schema", name: "memory_selector", strict: true, schema: SELECTOR_OUTPUT_SCHEMA },
+				},
+			};
+		case "openai-completions":
+			return {
+				...source,
+				response_format: {
+					type: "json_schema",
+					json_schema: { name: "memory_selector", strict: true, schema: SELECTOR_OUTPUT_SCHEMA },
+				},
+			};
+		case "google-generative-ai":
+		case "google-vertex":
+			return {
+				...source,
+				config: {
+					...object(source.config),
+					responseMimeType: "application/json",
+					responseJsonSchema: SELECTOR_OUTPUT_SCHEMA,
+				},
+			};
+		case "mistral-conversations":
+			return {
+				...source,
+				responseFormat: {
+					type: "json_schema",
+					jsonSchema: { name: "memory_selector", strict: true, schemaDefinition: SELECTOR_OUTPUT_SCHEMA },
+				},
+			};
+		case "bedrock-converse-stream":
+			return {
+				...source,
+				outputConfig: {
+					...object(source.outputConfig),
+					textFormat: {
+						type: "json_schema",
+						structure: { jsonSchema: { name: "memory_selector", schema: JSON.stringify(SELECTOR_OUTPUT_SCHEMA) } },
+					},
+				},
+			};
+		default:
+			// pi-messages and unknown custom APIs have no verified native structured
+			// output contract. Callers route them directly to the schema tool instead.
+			return payload;
 	}
-	// pi-messages and unknown custom APIs have no verified native structured
-	// output contract. Callers route them directly to the schema tool instead.
-	return payload;
 }
 
 function selectorTool(): Tool<typeof SELECTOR_OUTPUT_SCHEMA> {
@@ -247,7 +244,7 @@ function errorCode(value: unknown): string | undefined {
 	const record = object(value);
 	if (!record) return undefined;
 	if (typeof record.code === "string") return record.code.toUpperCase();
-	return errorCode(record.cause);
+	return record.cause === value ? undefined : errorCode(record.cause);
 }
 
 function errorMessages(value: unknown, seen = new Set<unknown>()): string[] {
@@ -594,7 +591,8 @@ export async function runChildAgent(options: {
 								tools: memoryTools,
 								assistantMessage: last,
 								context: { messages, tools: memoryTools },
-								signal: options?.signal ?? signal,
+								signal:
+									signal && options?.signal ? AbortSignal.any([signal, options.signal]) : (options?.signal ?? signal),
 								beforeToolCall,
 								onUpdate: options?.onUpdate,
 							},
@@ -603,16 +601,17 @@ export async function runChildAgent(options: {
 					scratchDir,
 				)
 			: { tools: memoryTools };
+		const parentTools = parentContext ? getCurrentTools(parentContext.messages) : [];
 		const fork =
 			parentContext &&
 			parentContext.model.provider === model.provider &&
 			parentContext.model.api === model.api &&
 			parentContext.model.id === model.id &&
 			parentContext.messages[0]?.role === "system" &&
-			getCurrentTools(parentContext.messages).every((declaration) => {
-				const executable = tools.find((tool) => tool.name === declaration.name);
+			tools.every((executable) => {
+				const declaration = parentTools.find((tool) => tool.name === executable.name);
 				return (
-					!executable ||
+					declaration &&
 					isDeepStrictEqual(
 						JSON.parse(JSON.stringify(executable.parameters)),
 						JSON.parse(JSON.stringify(declaration.parameters)),

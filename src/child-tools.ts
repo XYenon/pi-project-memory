@@ -17,7 +17,9 @@ import {
 import fg from "fast-glob";
 import {
 	assertContainedMarkdown,
+	containsVcsMetadataSegment,
 	isContainedPath,
+	isMarkdownPath,
 	normalizePathLexical,
 	resolveToolPath,
 	VCS_METADATA_DIRECTORIES,
@@ -125,19 +127,23 @@ async function resolveWritablePath(
 	const canonicalMemoryRoot = await realpath(env.memoryDir);
 	const expected = resolve(canonicalMemoryRoot, relative(resolve(env.memoryDir), absolute));
 	await ensureSafeParentDirectories(canonicalMemoryRoot, dirname(expected));
+	let canonical: string;
 	try {
 		const targetInfo = await lstat(expected);
 		if (!targetInfo.isSymbolicLink() && !targetInfo.isFile())
 			throw new Error(`Write target is not a regular file: ${rawPath}`);
 		if (!followTarget) return join(await realpath(dirname(expected)), basename(expected));
-		const canonical = await realpath(expected);
-		if (!isContainedPath(canonicalMemoryRoot, canonical))
-			throw new Error(`Write target resolves outside the memory directory: ${rawPath}`);
-		return canonical;
+		canonical = await realpath(expected);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		canonical = join(await realpath(dirname(expected)), basename(expected));
 	}
-	return join(await realpath(dirname(expected)), basename(expected));
+	if (!isContainedPath(canonicalMemoryRoot, canonical))
+		throw new Error(`Write target resolves outside the memory directory: ${rawPath}`);
+	const relativePath = relative(canonicalMemoryRoot, canonical);
+	if (!isMarkdownPath(relativePath) || containsVcsMetadataSegment(relativePath))
+		throw new Error(`Write target must be a Markdown file outside version control metadata: ${rawPath}`);
+	return canonical;
 }
 
 async function memoryPathSet(memoryDir: string, baselines: ReadonlyMap<string, ReadBaseline>): Promise<Set<string>> {
@@ -300,8 +306,12 @@ export function createChildTools(env: ToolEnvironment): AgentState["tools"] {
 						},
 					},
 				});
-				const content = params.content;
-				const nativeResult = await nativeWrite.execute(id, { path: filePath, content }, signal, onUpdate);
+				const nativeResult = await nativeWrite.execute(
+					id,
+					{ path: filePath, content: params.content },
+					signal,
+					onUpdate,
+				);
 				await commitMemory(filePath, expected, finalContent, signal);
 				const diff = generateDiffString(original ?? "", finalContent);
 				const text =
@@ -349,9 +359,8 @@ export function createChildTools(env: ToolEnvironment): AgentState["tools"] {
 					},
 				});
 				const nativeResult = await nativeEdit.execute(id, { path: filePath, edits: params.edits }, signal, onUpdate);
-				const finalContent = capturedEdit;
-				await commitMemory(filePath, snapshot.baseline, finalContent, signal);
-				const diff = generateDiffString(snapshot.content, finalContent);
+				await commitMemory(filePath, snapshot.baseline, capturedEdit, signal);
+				const diff = generateDiffString(snapshot.content, capturedEdit);
 				const nativeText = nativeResult.content[0]?.type === "text" ? nativeResult.content[0].text : "File edited";
 				const staleNotice = staleRecovered
 					? " The file changed after your earlier read; the edits still applied to the current content. Read it again before edits that depend on surrounding text."
@@ -363,14 +372,14 @@ export function createChildTools(env: ToolEnvironment): AgentState["tools"] {
 							text: withMemoryLint(
 								`${nativeText}${staleNotice}`,
 								filePath,
-								finalContent,
+								capturedEdit,
 								await memoryPathSet(env.memoryDir, baselines),
 							),
 						},
 					],
 					details: {
 						diff: diff.diff,
-						patch: generateUnifiedPatch(filePath, snapshot.content, finalContent),
+						patch: generateUnifiedPatch(filePath, snapshot.content, capturedEdit),
 						firstChangedLine: diff.firstChangedLine,
 						staleRecovered,
 					},
@@ -442,10 +451,15 @@ export function createChildTools(env: ToolEnvironment): AgentState["tools"] {
 					signal,
 					onUpdate,
 				);
-				assertChildRunAllowed(env, signal);
 				const details = result.details as { fullOutputPath?: string } | undefined;
 				const structured = result.structuredContent as { full_output_path?: string } | undefined;
 				const source = details?.fullOutputPath ?? structured?.full_output_path;
+				try {
+					assertChildRunAllowed(env, signal);
+				} catch (error) {
+					if (source) await rm(source, { force: true }).catch(() => {});
+					throw error;
+				}
 				if (source) {
 					const target = join(env.scratchDir, `bash-${randomUUID()}.log`);
 					await relocateToolOutput(result, source, target);
