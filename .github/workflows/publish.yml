@@ -1,0 +1,102 @@
+name: Publish
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: 12.31.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Verify tag matches package.json version
+        shell: bash
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          pkg_version="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json', 'utf8')).version")"
+          if [ "$tag_version" != "$pkg_version" ]; then
+            echo "Error: tag version ($tag_version) does not match package.json version ($pkg_version)" >&2
+            exit 1
+          fi
+          echo "Verified tag v$tag_version matches package.json version $pkg_version"
+
+      - name: Install search tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ripgrep fd-find
+          sudo ln -sf "$(command -v fdfind)" /usr/local/bin/fd
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check code, documentation, types, and tests
+        run: pnpm check
+
+      - name: Check package contents
+        run: pnpm pack --dry-run
+
+  publish:
+    name: Publish to npm
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: 12.31.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+
+      - name: Publish package
+        shell: bash
+        run: |
+          pkg_version="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json', 'utf8')).version")"
+          publish_args=(--access public --no-git-checks --provenance)
+          if [[ "$pkg_version" == *-* ]]; then
+            prerelease="${pkg_version#*-}"
+            dist_tag="${prerelease%%.*}"
+            if [[ -z "$dist_tag" || "$dist_tag" =~ ^[0-9]+$ ]]; then
+              dist_tag="next"
+            fi
+            publish_args+=(--tag "$dist_tag")
+          fi
+          echo "Publishing pi-project-memory@$pkg_version with npm $(npm --version) and pnpm $(pnpm --version)"
+          pnpm publish "${publish_args[@]}"
