@@ -505,7 +505,13 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		const generation = state.generation;
 		const current = () => runtime === state && generation === state.generation && ctx.isProjectTrusted();
 		let preparationTimedOut = false;
-		if (!prefetch) await captureExternalMemoryChanges(state).catch(() => {});
+		if (!prefetch)
+			await captureExternalMemoryChanges(state).catch((error) => {
+				if (!state.selectorWarningShown) {
+					state.selectorWarningShown = true;
+					notifyError(ctx, "memory recall", error);
+				}
+			});
 		else if (state.memoryIndexPrompt === undefined)
 			preparationTimedOut =
 				(await waitWithTimeout(
