@@ -505,9 +505,13 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		const generation = state.generation;
 		const current = () => runtime === state && generation === state.generation && ctx.isProjectTrusted();
 		let preparationTimedOut = false;
-		if (!prefetch) await captureExternalMemoryChanges(state);
+		if (!prefetch) await captureExternalMemoryChanges(state).catch(() => {});
 		else if (state.memoryIndexPrompt === undefined)
-			preparationTimedOut = (await waitWithTimeout(prefetch.preparation, remainingRecallTime(prefetch))) === null;
+			preparationTimedOut =
+				(await waitWithTimeout(
+					prefetch.preparation.catch(() => undefined),
+					remainingRecallTime(prefetch),
+				)) === null;
 		if (!current()) return;
 		if (state.memoryIndexPrompt === undefined) {
 			// A missing index would start another scan of the same stalled topics. Read an
@@ -671,8 +675,14 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		try {
 			const current = await readMarkdownFileSnapshot(paths.memoryDir, relativePath);
 			if (!current || !currentResult()) return;
-			state.turnSnapshot.set(relativePath, current.snapshot);
-			if (relativePath !== "MEMORY.md") state.recalled.set(relativePath, current.snapshot.mtimeMs);
+			const contentMatchesWrite =
+				event.toolName !== "write" ||
+				typeof event.input.content !== "string" ||
+				current.content === event.input.content;
+			if (contentMatchesWrite) {
+				state.turnSnapshot.set(relativePath, current.snapshot);
+				if (relativePath !== "MEMORY.md") state.recalled.set(relativePath, current.snapshot.mtimeMs);
+			}
 			const warnings = lintMemoryContent(filePath, current.content, new Set(state.turnSnapshot.keys()));
 			if (warnings.length > 0) {
 				const reminder = `<system-reminder source="project-memory-lint">\nThe memory write succeeded, but it needs correction:\n${warnings.map((value) => `- ${value}`).join("\n")}\n</system-reminder>`;
@@ -789,8 +799,9 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 			try {
 				if (runtime === state && state.paths && !state.shutdownTimedOut)
 					await trackExtractionPreparation(state, () => scheduleExtraction(ctx, state, "shutdown"));
-			} catch {
+			} catch (error) {
 				// Shutdown extraction failure must not prevent draining other maintenance passes.
+				notifyError(ctx, "memory extraction", error);
 			} finally {
 				await Promise.allSettled([...state.maintenancePasses]);
 			}

@@ -419,6 +419,10 @@ test("shutdown drains running maintenance and cleans up when shutdown extraction
 		t.mock.restoreAll();
 		syncBuiltinESMExports();
 	}
+	assert.ok(
+		notices.some((notice) => /memory extraction.*denied/.test(notice.message)),
+		"shutdown extraction failure was not reported",
+	);
 	await extension.commands.get("memory")!.handler("status", context);
 	assert.match(notices.at(-1)!.message, /has not initialized/);
 });
@@ -598,8 +602,13 @@ test("successful direct writes and edits suppress redundant selection", async (t
 	const { extension, context, faux, paths } = await createLifecycleHarness(t);
 	for (const toolName of ["write", "edit"]) {
 		const path = join(paths.memoryDir, `${toolName}.md`);
-		await writeFile(path, "---\ndescription: current topic\n---\nknown fact");
-		await extension.emit("tool_result", { toolName, input: { path }, content: [] }, context);
+		const content = "---\ndescription: current topic\n---\nknown fact";
+		await writeFile(path, content);
+		await extension.emit(
+			"tool_result",
+			{ toolName, input: toolName === "write" ? { path, content } : { path }, content: [] },
+			context,
+		);
 	}
 	faux.setResponses([fauxAssistantMessage(fauxToolCall("select_memories", { selected_memories: [] }))]);
 	await extension.emit(
@@ -608,6 +617,25 @@ test("successful direct writes and edits suppress redundant selection", async (t
 		context,
 	);
 	assert.equal(faux.state.callCount, 0);
+});
+
+test("direct write does not suppress recall when external content overwrites the file before tool_result", async (t) => {
+	const { extension, context, faux, paths } = await createLifecycleHarness(t);
+	const path = join(paths.memoryDir, "raced.md");
+	await writeFile(path, "---\ndescription: external topic\n---\nexternal fact");
+	await extension.emit(
+		"tool_result",
+		{ toolName: "write", input: { path, content: "---\ndescription: mine\n---\nmy fact" }, content: [] },
+		context,
+	);
+	faux.setResponses([fauxAssistantMessage(fauxToolCall("select_memories", { selected_memories: ["raced.md"] }))]);
+	const result = (await extension.emit(
+		"before_agent_start",
+		{ prompt: "external topic", systemPromptOptions: { sections: {} } },
+		context,
+	)) as { message?: { content: string } } | undefined;
+	assert.equal(faux.state.callCount, 1);
+	assert.match(result?.message?.content ?? "", /external fact/);
 });
 
 test("memory panel previews local files without charging recall or injecting context", async (t) => {
@@ -1452,6 +1480,25 @@ test("slow snapshot preparation still injects an existing MEMORY.md on the first
 		syncBuiltinESMExports();
 	}
 	assert.match(sections.auto_memory_index ?? "", /ready immediately/);
+});
+
+test("snapshot preparation failures do not abort memory prompt injection", async (t) => {
+	if (process.platform === "win32") return t.skip("POSIX directory permissions");
+	const { extension, context, paths, notices } = await createLifecycleHarness(t);
+	await writeFile(join(paths.memoryDir, "MEMORY.md"), "- [Note](note.md) — ready\n");
+	await chmod(paths.memoryDir, 0o100);
+	const sections: Record<string, string> = {};
+	try {
+		await extension.emit("before_agent_start", { prompt: "hello world", systemPromptOptions: { sections } }, context);
+		assert.match(sections.auto_memory ?? "", /auto memory/);
+		assert.match(sections.auto_memory_index ?? "", /ready/);
+		await eventually(
+			() => notices.some((notice) => /memory selector/.test(notice.message)),
+			"selector warning not emitted on preparation failure",
+		);
+	} finally {
+		await chmod(paths.memoryDir, 0o700);
+	}
 });
 
 test("recall prefetch waits two seconds, then delivers a late Pi steering message once", async (t) => {
