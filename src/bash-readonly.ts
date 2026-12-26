@@ -1430,11 +1430,28 @@ function normalizeTestCommand(node: Parser.SyntaxNode): NormalizedCommand | null
 	return { argv, env: {}, redirects: [], hasGlob: hasUnquotedGlob(node) };
 }
 
+function parseRedirect(child: Parser.SyntaxNode): NormalizedCommand["redirects"][number] | null {
+	const op =
+		child.children.find((part) => !part.isNamed)?.text ??
+		child.text.match(/^(?:\d*)(<<<?|>>?|<|>&|<&|&>>?)/)?.[1] ??
+		"";
+	const destination = child.childForFieldName("destination") ?? child.namedChildren.at(-1);
+	const target = destination ? staticValue(destination) : "";
+	return target === null ? null : { op, target };
+}
+
 function normalizeCommand(node: Parser.SyntaxNode): NormalizedCommand | null {
+	const redirects: NormalizedCommand["redirects"] = [];
 	const env: Record<string, string> = {};
 	const argv: string[] = [];
 	let previousEnd: number | undefined;
 	for (const child of node.namedChildren) {
+		if (child.type.endsWith("_redirect")) {
+			const redirect = parseRedirect(child);
+			if (!redirect) return null;
+			redirects.push(redirect);
+			continue;
+		}
 		if (child.type === "variable_assignment") {
 			const parsed = assignment(child);
 			if (!parsed) return null;
@@ -1451,10 +1468,10 @@ function normalizeCommand(node: Parser.SyntaxNode): NormalizedCommand | null {
 			if (/^(?:\\\n)+$/.test(gap)) argv[argv.length - 1] += value;
 			else argv.push(value);
 			previousEnd = child.endIndex;
-		}
+		} else return null;
 	}
 	if (argv.length === 0) return null;
-	return { argv, env, redirects: [], hasGlob: hasUnquotedGlob(node) };
+	return { argv, env, redirects, hasGlob: hasUnquotedGlob(node) };
 }
 
 /** Parse one literal command without assignments, redirects, or shell expansion. */
@@ -1474,6 +1491,8 @@ export function parseStaticBashCommand(command: string): string[] | null {
 }
 
 const UNSUPPORTED_SHELL_NODE_TYPES = new Set([
+	"declaration_command",
+	"unset_command",
 	"subshell",
 	"compound_statement",
 	"function_definition",
@@ -1498,14 +1517,9 @@ function collectCommands(root: Parser.SyntaxNode): NormalizedCommand[] | null {
 			const redirects = [...inheritedRedirects];
 			for (const child of node.namedChildren) {
 				if (!child.type.endsWith("_redirect")) continue;
-				const op =
-					child.children.find((part) => !part.isNamed)?.text ??
-					child.text.match(/^(?:\d*)(<<<?|>>?|<|>&|<&|&>>?)/)?.[1] ??
-					"";
-				const destination = child.childForFieldName("destination") ?? child.namedChildren.at(-1);
-				const target = destination ? staticValue(destination) : "";
-				if (target === null) return false;
-				redirects.push({ op, target });
+				const redirect = parseRedirect(child);
+				if (!redirect) return false;
+				redirects.push(redirect);
 			}
 			const body =
 				node.childForFieldName("body") ?? node.namedChildren.find((child) => !child.type.endsWith("_redirect"));
@@ -1517,8 +1531,7 @@ function collectCommands(root: Parser.SyntaxNode): NormalizedCommand[] | null {
 			// Bash's internal shell state may be absent from process.env. Reject it
 			// explicitly, including array elements that can remap approved commands.
 			if (SPECIAL_SHELL_VARIABLES.has(parsed.name)) return false;
-			if (!SAFE_ENV.has(parsed.name) && Object.hasOwn(process.env, parsed.name)) return false;
-			return true;
+			return SAFE_ENV.has(parsed.name);
 		}
 		if (node.type === "test_command" || node.type === "command") {
 			const command = node.type === "test_command" ? normalizeTestCommand(node) : normalizeCommand(node);
@@ -1847,6 +1860,7 @@ function classifyGit(argv: string[]): BashPathIntent[] | null {
 					value.startsWith("--config-env") ||
 					value.startsWith("--exec-path") ||
 					value === "--show-signature" ||
+					(!["diff", "log", "show"].includes(sub) && /^-(?!-)[^O]*O/.test(value)) ||
 					["--exec", "--ext-diff", "--textconv", "--contents", "--output", "--filters", "--open-files-in-pager"].some(
 						(flag) => value === flag || value.startsWith(`${flag}=`),
 					) ||
@@ -2288,14 +2302,22 @@ function classifyCommand(command: NormalizedCommand, platform: NodeJS.Platform):
 		return info;
 	}
 	if (name === "jq") {
-		if (
-			args.some((value) =>
-				["-f", "-L", "--from-file", "--rawfile", "--slurpfile", "--run-tests", "--library-path"].some(
+		for (let index = 0; index < args.length; index++) {
+			const value = args[index] ?? "";
+			if (value === "--") break;
+			// A literal "--" consumed as an argument does not end option parsing.
+			if (value === "--arg" || value === "--argjson") {
+				index += 2;
+				continue;
+			}
+			if (
+				/^-(?!-).*[fL]/s.test(value) ||
+				["--argfile", "--from-file", "--rawfile", "--slurpfile", "--run-tests", "--library-path"].some(
 					(option) => value === option || value.startsWith(`${option}=`),
-				),
+				)
 			)
-		)
-			return null;
+				return null;
+		}
 		if (args.some((value) => /\b(?:env|include|import)\b|\$ENV/.test(value))) return null;
 		const positionals = args.filter((value) => !value.startsWith("-"));
 		intents.push(...positionals.slice(1).map((value) => path(value, "argument")));
@@ -2383,12 +2405,30 @@ function classifyCommand(command: NormalizedCommand, platform: NodeJS.Platform):
 	}
 	if (name === "xargs") {
 		if (platform === "win32") return null;
+		// GNU --replace takes an optional attached value. A following word is the command.
+		if (args.includes("--replace")) return null;
 		const parsed = parseOptions(args, XARGS_OPTIONS, { stopAtPositional: true });
 		if (parsed?.positionals.length === 0) return info;
 		const target = parsed?.positionals[0];
 		if (!target) return null;
-		const replacement = optionValues(parsed, ["-I", "--replace"])[0];
-		if (replacement && target.includes(replacement)) return null;
+		// Only allow utilities whose positional operands cannot execute code or write files.
+		if (
+			!["echo", "printf", "cat", "head", "tail", "wc", "stat", "ls", "sha256sum", "sha1sum", "md5sum", "sort"].includes(
+				target,
+			)
+		)
+			return null;
+		const replacements = optionValues(parsed, ["-I", "--replace"]);
+		if (replacements.length > 1) return null;
+		const replacement = replacements[0];
+		const separator = parsed.positionals.indexOf("--");
+		if (
+			replacement &&
+			(separator < 0 || parsed.positionals.slice(0, separator + 1).some((arg) => arg.includes(replacement)))
+		)
+			return null;
+		// sort can open an output file. Require an unambiguous end of options.
+		if (target === "sort" && separator !== 1) return null;
 		// Validate the nested command and fixed operands before execution. Native
 		// xargs expands stdin later; there is no runtime path rewriting or runner.
 		const nested = classifyCommand({ argv: parsed.positionals, env: {}, redirects: [], hasGlob: false }, platform);
@@ -2398,14 +2438,6 @@ function classifyCommand(command: NormalizedCommand, platform: NodeJS.Platform):
 			const format = args[args[0] === "--" ? 1 : 0];
 			if (!safePrintf(args, true) || (replacement && format?.includes(replacement))) return null;
 		}
-		// Unknown input must not introduce options that execute programs or write.
-		if (
-			["rg", "sort", "file", "jq", "awk", "sed", "find", "fd", "git", "gh", "docker", "date", "xargs"].includes(
-				nested.name,
-			) &&
-			!nested.argv.includes("--")
-		)
-			return null;
 		intents.push(...nested.pathIntents.filter((intent) => !replacement || !intent.value.includes(replacement)));
 		if (nested.workingDirectoryIntents?.length) info.workingDirectoryIntents = nested.workingDirectoryIntents;
 		return info;

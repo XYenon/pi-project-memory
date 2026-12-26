@@ -150,6 +150,7 @@ const LETTER_CONFUSABLES: Readonly<Record<string, string>> = {
 	ꭶ: "g",
 	ꓖ: "g",
 	һ: "h",
+	Н: "h",
 	Η: "h",
 	ʜ: "h",
 	հ: "h",
@@ -265,6 +266,7 @@ function tagCharacterSkeleton(character: string): string | null {
 }
 
 function isInitialTagFiller(character: string): boolean {
+	if (TAG_FILLER.test(character)) return true;
 	return (
 		!ANGLE_CONFUSABLES.has(character) &&
 		!CLOSE_ANGLE_CONFUSABLES.has(character) &&

@@ -680,6 +680,45 @@ test("restricted Bash rejects command remapping before executing it", async (t) 
 	}
 });
 
+for (const targetName of ["hooks/keep.md", "private.txt", ".git/keep.md", ".git/new.md"]) {
+	test(`memory aliases cannot mutate ${targetName}`, async (t) => {
+		const env = await createToolWorkspace(t, "pi-memory-alias-");
+		const tools = toolMap(
+			createChildTools({
+				...env,
+				mode: "extractor",
+				cwd: env.projectRoot,
+				isCurrentGeneration: () => true,
+				touchedPaths: new Set(),
+			}),
+		);
+		const target = join(env.memoryDir, targetName);
+		const alias = join(env.memoryDir, "alias");
+		const path = join(alias, targetName.split("/")[1] ?? "note.md");
+		const creating = targetName === ".git/new.md";
+		const deleting = targetName.startsWith("hooks/");
+		if (creating || deleting) {
+			const directory = join(env.memoryDir, creating ? ".git" : "hooks");
+			await mkdir(directory);
+			await symlink(directory, alias, "junction");
+		} else {
+			await mkdir(alias);
+			if (targetName.startsWith(".git/")) await mkdir(join(env.memoryDir, ".git"));
+			await symlink(target, path);
+		}
+		if (!creating) {
+			await writeFile(target, "keep\n");
+			assert.notEqual((await tools.get("read")!.execute("read", { path })).isError, true);
+		}
+		const result = deleting
+			? await tools.get("bash")!.execute("delete", { command: `rm '${path}'` })
+			: await tools.get("write")!.execute("write", { path, content: "changed\n" });
+		assert.equal(result.isError, true);
+		if (creating) await assert.rejects(readFile(target), { code: "ENOENT" });
+		else assert.equal(await readFile(target, "utf8"), "keep\n");
+	});
+}
+
 test("reads can follow symlinks while writes stay contained and rm needs no read baseline", async (t) => {
 	const { root, memoryDir, projectRoot, locksDir } = await createToolWorkspace(t, "pi-memory-native-delete-");
 	const outside = join(root, "outside.md");

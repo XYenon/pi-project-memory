@@ -65,7 +65,75 @@ test("rejects assignments to special shell state, including array elements", () 
 		}
 	}
 	denies("PATH[0]=/tmp; cat README.md");
-	allows("PI_MEMORY_TEST_VALUE=hello; cat README.md");
+	denies("PI_MEMORY_TEST_VALUE=hello; cat README.md");
+	allows("LANG=C; cat README.md");
+});
+
+test("applies redirect policy before the command name", () => {
+	for (const prefix of ["> /tmp/out", ">> /tmp/out", "< /dev/tcp/example.com/80"]) denies(`${prefix} echo hi`);
+	allows("> /dev/null echo hi");
+	const result = classifyReadOnlyBash("< input.txt cat");
+	assert.equal(result.commands[0]?.pathIntents[0]?.source, "redirect");
+	assert.equal(result.commands[0]?.pathIntents[0]?.value, "input.txt");
+});
+
+test("rejects declarations, unset and unapproved standalone assignments", () => {
+	for (const prefix of [
+		"export GIT_EXTERNAL_DIFF=helper",
+		"declare LANG=C",
+		"unset LANG",
+		"LD_PRELOAD=lib.so",
+		"GIT_CONFIG_COUNT=1",
+		"UNLISTED_MEMORY_VAR=hello",
+	])
+		denies(`${prefix}; git diff`);
+	allows("LANG=C; git diff");
+});
+
+test("git grep cannot select a pager with short options", () => {
+	for (const option of ["-O", "-O pager", "-Opager", "-nOpager"]) denies(`git grep ${option} needle`);
+	allows("git diff -O order.txt");
+});
+
+test("xargs cannot turn input into options, commands or output paths", () => {
+	for (const inner of [
+		"--replace rm",
+		"-I {} sort {} --",
+		"--replace=@ cat prefix@ --",
+		"-I{} cat {}",
+		"-I{} -I@ head @ --",
+		"find . --",
+		"fd --",
+		"fdfind --",
+		"uniq input --",
+		"tree",
+		"man",
+		"base64",
+		"rg --",
+		"file --",
+		"jq . --",
+		"sed -n p --",
+		"git diff --",
+		"gh --",
+		"docker --",
+		"date --",
+		"xargs --",
+	])
+		denies(`xargs ${inner}`);
+});
+
+test("jq blocks file-loading short clusters and argfile", () => {
+	for (const option of [
+		"--arg key -- -rf /tmp/filter",
+		"-rf /tmp/filter",
+		"-nf /tmp/filter",
+		"-f/tmp/filter",
+		"-L/tmp/lib",
+		"--argfile v data",
+		"--argfile=v",
+	])
+		denies(`jq ${option} .`);
+	allows("jq -r . -- -file");
 });
 
 test("parses typed options and file-valued operands", () => {

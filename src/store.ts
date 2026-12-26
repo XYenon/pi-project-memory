@@ -14,7 +14,7 @@ import {
 	stat,
 	utimes,
 } from "node:fs/promises";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import fg from "fast-glob";
 import YAML from "yaml";
@@ -916,6 +916,33 @@ export function topicCatalog(topics: MemoryTopic[]): string {
 		.join("\n");
 }
 
+const PROTECTED_MEMORY_DIRECTORIES = new Set([
+	...VCS_METADATA_DIRECTORIES,
+	".claude",
+	".cargo",
+	".devcontainer",
+	".githooks",
+	".husky",
+	".idea",
+	".mvn",
+	".vscode",
+	".yarn",
+	"agents",
+	"commands",
+	"config",
+	"head",
+	"hooks",
+	"node_modules",
+	"objects",
+	"refs",
+	"skills",
+]);
+
+export function assertDeletableMemoryPath(relativePath: string, separator: string): void {
+	if (relativePath.split(separator).some((segment) => PROTECTED_MEMORY_DIRECTORIES.has(segment.toLowerCase())))
+		throw new Error("rm cannot delete from a protected memory subdirectory");
+}
+
 export async function safeDeleteMemoryFile(
 	memoryDir: string,
 	filePath: string,
@@ -925,6 +952,7 @@ export async function safeDeleteMemoryFile(
 ): Promise<void> {
 	const [canonicalRoot, canonicalParent] = await Promise.all([realpath(memoryDir), realpath(dirname(filePath))]);
 	const canonicalFile = join(canonicalParent, basename(filePath));
+	assertDeletableMemoryPath(relative(canonicalRoot, canonicalParent), sep);
 	if (!isContainedPath(canonicalRoot, canonicalFile) || !isMarkdownPath(canonicalFile))
 		throw new Error(
 			`delete target is outside memory or is not ${process.platform === "win32" ? "a .md file" : "lowercase .md"}`,

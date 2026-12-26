@@ -58,6 +58,19 @@ test("memory deletion still requires one static command without assignments or r
 	await access(path);
 });
 
+test("rm checks globs only below the memory root", async (t) => {
+	const { root } = await createToolWorkspace(t, "pi-rm-");
+	const memoryDir = join(root, "[app]", "memory");
+	const policy = { cwd: root, memoryDir };
+	const path = join(memoryDir, "note.md");
+	assert.deepEqual(await prepareRestrictedBash(`rm '${path}'`, policy), {
+		kind: "delete",
+		paths: [path],
+		force: false,
+	});
+	await assert.rejects(prepareRestrictedBash(`rm '${join(memoryDir, "[ab].md")}'`, policy), /non-glob/);
+});
+
 test("rm normalizes every accepted Windows operand form before containment", async () => {
 	const memoryDir = "C:\\pi-rm-fixture\\memory";
 	const cwd = "C:\\pi-rm-fixture\\project";

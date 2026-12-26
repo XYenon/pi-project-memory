@@ -2,7 +2,8 @@ import { realpath } from "node:fs/promises";
 import { posix, win32 } from "node:path";
 import type { BashToolOptions } from "@earendil-works/pi-coding-agent";
 import { classifyReadOnlyBash, parseStaticBashCommand } from "./bash-readonly.ts";
-import { assertContainedMarkdown, normalizePathLexical, VCS_METADATA_DIRECTORIES } from "./paths.ts";
+import { assertContainedMarkdown, normalizePathLexical } from "./paths.ts";
+import { assertDeletableMemoryPath } from "./store.ts";
 
 export interface RestrictedBashPolicy {
 	memoryDir: string;
@@ -17,28 +18,6 @@ export type PreparedBash =
 			command: string;
 			options: BashToolOptions;
 	  };
-
-const PROTECTED_MEMORY_DIRECTORIES = new Set([
-	...VCS_METADATA_DIRECTORIES,
-	".claude",
-	".cargo",
-	".devcontainer",
-	".githooks",
-	".husky",
-	".idea",
-	".mvn",
-	".vscode",
-	".yarn",
-	"agents",
-	"commands",
-	"config",
-	"head",
-	"hooks",
-	"node_modules",
-	"objects",
-	"refs",
-	"skills",
-]);
 
 const WINDOWS_ABSOLUTE_OPERAND = /^(?:[a-zA-Z]:[\\/]|[\\/]|~(?:[\\/]|$))/;
 
@@ -68,12 +47,11 @@ function parseDelete(
 		// link itself. The typed command is never rewritten; `path` is only used for
 		// validation and the delete call.
 		const normalized = normalizePathLexical(memoryDir, raw, platform);
-		if (/[*?[]/.test(normalized)) throw new Error("rm requires absolute, non-glob Markdown paths");
 		const path = assertContainedMarkdown(memoryDir, normalized, platform);
 		const flavor = platform === "win32" ? win32 : posix;
 		const relativePath = flavor.relative(flavor.resolve(memoryDir), path);
-		if (relativePath.split(flavor.sep).some((segment) => PROTECTED_MEMORY_DIRECTORIES.has(segment.toLowerCase())))
-			throw new Error("rm cannot delete from a protected memory subdirectory");
+		if (/[*?[]/.test(relativePath)) throw new Error("rm requires absolute, non-glob Markdown paths");
+		assertDeletableMemoryPath(relativePath, flavor.sep);
 		paths.push(path);
 	}
 	if (paths.length === 0) throw new Error("rm requires at least one Markdown path");

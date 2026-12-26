@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { access } from "node:fs/promises";
-import { join } from "node:path";
+import { win32 } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -44,9 +44,14 @@ function defaultExists(path: string): Promise<boolean> {
 	);
 }
 
-async function defaultFindOnPath(name: string): Promise<string[]> {
+async function defaultFindOnPath(name: string, env: NodeJS.ProcessEnv): Promise<string[]> {
 	try {
-		const { stdout } = await execFileAsync("where", [name], { windowsHide: true, timeout: VALIDATION_TIMEOUT_MS });
+		const { stdout } = await execFileAsync("where", [`$PATH:${name}`], {
+			cwd: env.SystemRoot ?? (process.platform === "win32" ? "C:\\Windows" : undefined),
+			env,
+			windowsHide: true,
+			timeout: VALIDATION_TIMEOUT_MS,
+		});
 		return stdout
 			.split(/\r?\n/)
 			.map((line) => line.trim())
@@ -56,9 +61,12 @@ async function defaultFindOnPath(name: string): Promise<string[]> {
 	}
 }
 
-async function defaultValidate(path: string): Promise<string | undefined> {
+async function defaultValidate(path: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
 	try {
+		const pathKey = Object.keys(env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
+		const searchPath = [win32.dirname(path), env[pathKey]].filter(Boolean).join(win32.delimiter);
 		const { stdout } = await execFileAsync(path, ["-c", "uname -s"], {
+			env: { ...env, [pathKey]: searchPath },
 			windowsHide: true,
 			timeout: VALIDATION_TIMEOUT_MS,
 		});
@@ -86,8 +94,8 @@ export async function probeShell(options: ShellProbeOptions = {}): Promise<Shell
 	const platform = options.platform ?? process.platform;
 	const env = options.env ?? process.env;
 	const exists = options.exists ?? defaultExists;
-	const findOnPath = options.findOnPath ?? defaultFindOnPath;
-	const validate = options.validate ?? defaultValidate;
+	const findOnPath = options.findOnPath ?? ((name: string) => defaultFindOnPath(name, env));
+	const validate = options.validate ?? ((path: string) => defaultValidate(path, env));
 	const explicit = options.shellPath?.trim() || null;
 
 	if (platform !== "win32") return { available: true, ...(explicit ? { path: explicit } : {}) };
@@ -105,7 +113,7 @@ export async function probeShell(options: ShellProbeOptions = {}): Promise<Shell
 
 	const localAppData = env.LOCALAPPDATA?.trim();
 	const fixed = [DEFAULT_GIT_BASH_PATH];
-	if (localAppData) fixed.push(join(localAppData, "Programs", "Git", "bin", "bash.exe"));
+	if (localAppData) fixed.push(win32.join(localAppData, "Programs", "Git", "bin", "bash.exe"));
 	for (const candidate of fixed) {
 		const available = await check(candidate);
 		if (available) return available;

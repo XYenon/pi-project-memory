@@ -17,7 +17,9 @@ import {
 import fg from "fast-glob";
 import {
 	assertContainedMarkdown,
+	containsVcsMetadataSegment,
 	isContainedPath,
+	isMarkdownPath,
 	normalizePathLexical,
 	resolveToolPath,
 	VCS_METADATA_DIRECTORIES,
@@ -125,19 +127,23 @@ async function resolveWritablePath(
 	const canonicalMemoryRoot = await realpath(env.memoryDir);
 	const expected = resolve(canonicalMemoryRoot, relative(resolve(env.memoryDir), absolute));
 	await ensureSafeParentDirectories(canonicalMemoryRoot, dirname(expected));
+	let canonical: string;
 	try {
 		const targetInfo = await lstat(expected);
 		if (!targetInfo.isSymbolicLink() && !targetInfo.isFile())
 			throw new Error(`Write target is not a regular file: ${rawPath}`);
 		if (!followTarget) return join(await realpath(dirname(expected)), basename(expected));
-		const canonical = await realpath(expected);
-		if (!isContainedPath(canonicalMemoryRoot, canonical))
-			throw new Error(`Write target resolves outside the memory directory: ${rawPath}`);
-		return canonical;
+		canonical = await realpath(expected);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		canonical = join(await realpath(dirname(expected)), basename(expected));
 	}
-	return join(await realpath(dirname(expected)), basename(expected));
+	if (!isContainedPath(canonicalMemoryRoot, canonical))
+		throw new Error(`Write target resolves outside the memory directory: ${rawPath}`);
+	const relativePath = relative(canonicalMemoryRoot, canonical);
+	if (!isMarkdownPath(relativePath) || containsVcsMetadataSegment(relativePath))
+		throw new Error(`Write target must be a Markdown file outside version control metadata: ${rawPath}`);
+	return canonical;
 }
 
 async function memoryPathSet(memoryDir: string, baselines: ReadonlyMap<string, ReadBaseline>): Promise<Set<string>> {
