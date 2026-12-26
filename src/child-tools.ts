@@ -300,8 +300,12 @@ export function createChildTools(env: ToolEnvironment): AgentState["tools"] {
 						},
 					},
 				});
-				const content = params.content;
-				const nativeResult = await nativeWrite.execute(id, { path: filePath, content }, signal, onUpdate);
+				const nativeResult = await nativeWrite.execute(
+					id,
+					{ path: filePath, content: params.content },
+					signal,
+					onUpdate,
+				);
 				await commitMemory(filePath, expected, finalContent, signal);
 				const diff = generateDiffString(original ?? "", finalContent);
 				const text =
@@ -349,9 +353,8 @@ export function createChildTools(env: ToolEnvironment): AgentState["tools"] {
 					},
 				});
 				const nativeResult = await nativeEdit.execute(id, { path: filePath, edits: params.edits }, signal, onUpdate);
-				const finalContent = capturedEdit;
-				await commitMemory(filePath, snapshot.baseline, finalContent, signal);
-				const diff = generateDiffString(snapshot.content, finalContent);
+				await commitMemory(filePath, snapshot.baseline, capturedEdit, signal);
+				const diff = generateDiffString(snapshot.content, capturedEdit);
 				const nativeText = nativeResult.content[0]?.type === "text" ? nativeResult.content[0].text : "File edited";
 				const staleNotice = staleRecovered
 					? " The file changed after your earlier read; the edits still applied to the current content. Read it again before edits that depend on surrounding text."
@@ -363,14 +366,14 @@ export function createChildTools(env: ToolEnvironment): AgentState["tools"] {
 							text: withMemoryLint(
 								`${nativeText}${staleNotice}`,
 								filePath,
-								finalContent,
+								capturedEdit,
 								await memoryPathSet(env.memoryDir, baselines),
 							),
 						},
 					],
 					details: {
 						diff: diff.diff,
-						patch: generateUnifiedPatch(filePath, snapshot.content, finalContent),
+						patch: generateUnifiedPatch(filePath, snapshot.content, capturedEdit),
 						firstChangedLine: diff.firstChangedLine,
 						staleRecovered,
 					},

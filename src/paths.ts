@@ -206,7 +206,6 @@ function configuredMemoryDirectory(value: string | null): string | null {
 		if (
 			normalizedTail === "." ||
 			normalizedTail === ".." ||
-			normalizedTail.startsWith(`..${sep}`) ||
 			normalizedTail.startsWith("../") ||
 			normalizedTail.startsWith("..\\")
 		)

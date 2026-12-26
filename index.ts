@@ -70,7 +70,15 @@ const UPDATE_MESSAGE = "pi-project-memory-update";
 const RECALL_BUDGET = 61_440;
 const RECALL_PREFETCH_DEADLINE_MS = 2_000;
 const USAGE_KEY = Symbol.for("pi-project-memory.backgroundUsage");
-type BackgroundUsage = Record<"selector" | "extractor" | "dream", Usage>;
+type BackgroundUsage = Record<MemoryRole, Usage>;
+
+function relativeMemoryPath(memoryDir: string, filePath: string): string {
+	return relative(memoryDir, filePath).split(sep).join("/");
+}
+
+function extractTextContent(content: readonly { type: string; text?: string }[]): string {
+	return content.flatMap((block) => (block.type === "text" && block.text !== undefined ? [block.text] : [])).join("\n");
+}
 
 function processBackgroundUsage(): BackgroundUsage {
 	const processState = globalThis as typeof globalThis & { [USAGE_KEY]?: BackgroundUsage };
@@ -380,7 +388,12 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		}
 		const update = drainMemoryUpdates(state);
 		if (recalls.length === 0) return updateMessage(update)?.message;
-		const recalledChars = recalls.reduce((total, recall) => total + recalledMemoryChargedContent(recall).length, 0);
+		const memories = recalls.map((recall) => ({
+			path: recall.filename,
+			mtimeMs: recall.mtimeMs,
+			chars: recalledMemoryChargedContent(recall).length,
+		}));
+		const recalledChars = memories.reduce((total, memory) => total + memory.chars, 0);
 		state.recallBytes += recalledChars;
 		return {
 			customType: RECALL_MESSAGE,
@@ -391,11 +404,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 				stalePaths: update.stalePaths,
 				recallChars: recalledChars,
 				files: recalls.map((recall) => recall.filename),
-				memories: recalls.map((recall) => ({
-					path: recall.filename,
-					mtimeMs: recall.mtimeMs,
-					chars: recalledMemoryChargedContent(recall).length,
-				})),
+				memories,
 				updatedPaths: update.paths,
 			},
 		};
@@ -548,10 +557,9 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		if (event.toolName === "read") {
 			const filePath = memoryPathFromToolInput(paths.memoryDir, ctx.cwd, event.input);
 			if (!filePath) return;
-			const relativePath = relative(paths.memoryDir, filePath).split(sep).join("/");
+			const relativePath = relativeMemoryPath(paths.memoryDir, filePath);
 			const snapshot = await snapshotMarkdownFile(paths.memoryDir, relativePath, state.turnSnapshot.get(relativePath));
 			if (snapshot) state.readSnapshots.set(event.toolCallId, { path: relativePath, snapshot });
-			return;
 		}
 	});
 
@@ -565,9 +573,8 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		}
 		const filePath = memoryPathFromToolInput(paths.memoryDir, ctx.cwd, event.input);
 		if (!filePath) return;
-		const relativePath = relative(paths.memoryDir, filePath).split(sep).join("/");
+		const relativePath = relativeMemoryPath(paths.memoryDir, filePath);
 		if (event.toolName === "read") {
-			const resultText = event.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
 			const beforeRead = state.readSnapshots.get(event.toolCallId);
 			state.readSnapshots.delete(event.toolCallId);
 			const currentSnapshot = await snapshotMarkdownFile(paths.memoryDir, relativePath, beforeRead?.snapshot);
@@ -575,18 +582,17 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 				beforeRead?.path === relativePath &&
 				currentSnapshot !== undefined &&
 				beforeRead.snapshot.hash === currentSnapshot.hash;
-			if (unchangedDuringRead) state.turnSnapshot.set(relativePath, currentSnapshot);
+			if (!unchangedDuringRead) return;
+			state.turnSnapshot.set(relativePath, currentSnapshot);
 			// Claude suppresses recall only after the ordinary Read state records a
 			// complete view. Partial pages remain eligible for automatic recall.
-			if (isCompleteMemoryRead(event.input, event) && unchangedDuringRead) {
+			if (isCompleteMemoryRead(event.input, event)) {
 				state.recalled.set(relativePath, currentSnapshot.mtimeMs);
 				state.loadedMemoryPaths.add(relativePath);
 				state.staleLoadedMemoryPaths.delete(relativePath);
 			}
-			if (unchangedDuringRead) {
-				const reminder = staleMemoryToolReminder(currentSnapshot.mtimeMs);
-				if (reminder) return replaceToolResultText(event, `${reminder}\n${resultText}`);
-			}
+			const reminder = staleMemoryToolReminder(currentSnapshot.mtimeMs);
+			if (reminder) return replaceToolResultText(event, `${reminder}\n${extractTextContent(event.content)}`);
 			return;
 		}
 		if (event.toolName !== "write" && event.toolName !== "edit") return;
@@ -600,8 +606,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 			const warnings = lintMemoryContent(filePath, current.content, new Set(state.turnSnapshot.keys()));
 			if (warnings.length > 0) {
 				const reminder = `<system-reminder source="project-memory-lint">\nThe memory write succeeded, but it needs correction:\n${warnings.map((value) => `- ${value}`).join("\n")}\n</system-reminder>`;
-				const existing = event.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
-				return replaceToolResultText(event, `${existing}\n\n${reminder}`);
+				return replaceToolResultText(event, `${extractTextContent(event.content)}\n\n${reminder}`);
 			}
 		} catch {}
 	});
@@ -753,7 +758,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 			const enabledPaths = !previous.enabled && next.enabled ? await initializeRuntimePaths(ctx, next) : undefined;
 			cancelRecallPrefetch(state);
 			cancelIdleTimer(state);
-			if (previous.enabled && next.enabled) invalidatePasses(state);
+			if (previous.enabled) invalidatePasses(state);
 			state.config = next;
 			state.shell = undefined;
 			state.memoryIndexPrompt = undefined;
@@ -761,7 +766,6 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 			state.selectorHistory.length = 0;
 			state.lastDreamScanAt = 0;
 			if (previous.enabled && !next.enabled) {
-				invalidatePasses(state);
 				state.paths = undefined;
 				state.turnSnapshot = new Map();
 				state.pendingMemoryUpdates.length = 0;
@@ -837,9 +841,16 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 			if (ctx.mode !== "tui" || !["", "status", "list"].includes(command)) return runMemoryCommand(args, ctx);
 			if (!runtime || !ctx.isProjectTrusted()) return runMemoryCommand(args, ctx);
 			const state = runtime;
-			const loadPanelData = async (): Promise<MemoryPanelData> => {
-				if (runtime !== state || !ctx.isProjectTrusted())
+			const assertPanelSession = (generation?: number) => {
+				if (
+					runtime !== state ||
+					!ctx.isProjectTrusted() ||
+					(generation !== undefined && state.generation !== generation)
+				)
 					throw new Error("Memory session changed. Close and reopen /memory.");
+			};
+			const loadPanelData = async (): Promise<MemoryPanelData> => {
+				assertPanelSession();
 				state.shell ??= await probeShell({ shellPath: state.config.shellPath });
 				const paths = state.paths;
 				const topics = paths ? await scanTopics(paths.memoryDir) : [];
@@ -879,20 +890,18 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 					async (topic) => {
 						const paths = state.paths;
 						const generation = state.generation;
-						if (!paths || runtime !== state || !ctx.isProjectTrusted())
-							throw new Error("Memory session changed. Close and reopen /memory.");
+						assertPanelSession();
+						if (!paths) throw new Error("Memory session changed. Close and reopen /memory.");
 						assertContainedMarkdown(paths.memoryDir, topic.filePath);
 						if (!(await safeMainMemoryTarget(paths.memoryDir, topic.filePath)))
 							throw new Error("Memory file is no longer a regular file inside the memory directory.");
 						const item = await recallTopic(topic);
-						if (runtime !== state || state.generation !== generation || !ctx.isProjectTrusted())
-							throw new Error("Memory session changed. Close and reopen /memory.");
+						assertPanelSession(generation);
 						return `File: ${topic.filePath}\nType: ${topic.type}\n${topic.description}\n\n${item.content}${item.truncated ? "\n\nPreview limited to 200 lines or 4 KiB. Open the file directly for its full contents." : ""}`;
 					},
 					command === "list" ? "topics" : "overview",
 					async (action, notify) => {
-						if (runtime !== state || !ctx.isProjectTrusted())
-							throw new Error("Memory session changed. Close and reopen /memory.");
+						assertPanelSession();
 						if (action !== "refresh") {
 							const panelContext = {
 								...ctx,
@@ -1025,10 +1034,10 @@ async function restoreRecalledPaths(ctx: ExtensionContext, memoryDir?: string): 
 				if (!input || message.isError || !isCompleteMemoryRead(input, message)) continue;
 				const filePath = memoryPathFromToolInput(memoryDir, ctx.cwd, input);
 				if (!filePath) continue;
-				const relativePath = relative(memoryDir, filePath).split(sep).join("/");
+				const relativePath = relativeMemoryPath(memoryDir, filePath);
 				const snapshot = await snapshotMarkdownFile(memoryDir, relativePath);
 				if (!snapshot) continue;
-				const text = message.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n");
+				const text = extractTextContent(message.content);
 				// The stale reminder is prepended to the tool result, not stored in the file.
 				const withoutReminder = text.replace(
 					/^<system-reminder>\nThis memory is \d+ days old\.[^\n]*\n<\/system-reminder>\n/,
@@ -1202,7 +1211,6 @@ async function scheduleExtraction(
 		return "failed";
 	}
 	cancelIdleTimer(state);
-	if (state.shuttingDown && trigger !== "shutdown") return "failed";
 
 	const release = await acquireLock(join(paths.locksDir, "extract.lock"), 15 * 60_000);
 	if (!release) {
@@ -1230,11 +1238,8 @@ async function scheduleExtraction(
 		const sourceMessageCount = source.filter(
 			(message) => message.role === "user" || message.role === "assistant",
 		).length;
-		// Reload may turn auto-memory off or replace the operation's config while
-		// topic scanning and transcript preparation are in flight. Consume only the
-		// trailing request that this new pass is about; input during the child sets
-		// the flag again for the controller to flush afterward.
-		if (!operationIsCurrent(state, ctx, identity)) return "failed";
+		// Consume only the trailing request that this new pass is about; input
+		// during the child sets the flag again for the controller to flush afterward.
 		state.trailingExtraction = state.inputSerial !== inputSerial || (trigger !== "trailing" && trailingAtEntry);
 		const abortController = new AbortController();
 		const stopValidityMonitor = monitorOperationValidity(state, ctx, identity, abortController);
@@ -1531,13 +1536,14 @@ function showMemoryUpdate(ctx: ExtensionContext, state: RuntimeState, source: Pe
 	if (!ctx.hasUI || state.shuttingDown) return;
 	const updates = state.pendingMemoryUpdates.filter((update) => update.source === source && !update.displayed);
 	if (!updates.length) return;
+	const stalePaths = [...state.staleLoadedMemoryPaths].sort();
 	if (!state.panelOpen)
 		state.appendEntry(UPDATE_MESSAGE, {
 			updates: structuredClone(updates),
-			stalePaths: [...state.staleLoadedMemoryPaths].sort(),
+			stalePaths,
 		});
 	for (const update of updates) update.displayed = true;
-	state.lastDisplayedStalePaths = JSON.stringify([...state.staleLoadedMemoryPaths].sort());
+	state.lastDisplayedStalePaths = JSON.stringify(stalePaths);
 }
 
 interface MemoryUpdateMessage {

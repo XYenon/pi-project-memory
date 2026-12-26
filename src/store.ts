@@ -66,20 +66,27 @@ export function truncateIndex(raw: string): string {
 	return `${visible}\n\n> WARNING: MEMORY.md was truncated (${originalLines} lines, ${originalChars} characters). Keep the index below ${INDEX_LINE_CAP} lines and approximately 25KB.`;
 }
 
-export async function readRegularFileNoFollow(filePath: string): Promise<string> {
+async function readStableUtf8NoFollow(
+	filePath: string,
+	notRegularMessage = `Not a regular file: ${filePath}`,
+	changedMessage = `File changed while it was read: ${filePath}`,
+): Promise<{ content: string; stat: Stats }> {
 	await rejectReparsePathAncestor(filePath);
 	const handle = await open(filePath, NO_FOLLOW_READ);
 	try {
 		const before = await handle.stat();
-		if (!before.isFile()) throw new Error(`Not a regular file: ${filePath}`);
+		if (!before.isFile()) throw new Error(notRegularMessage);
 		const content = await handle.readFile({ encoding: "utf8" });
 		const after = await handle.stat();
-		if (before.mtimeMs !== after.mtimeMs || before.size !== after.size)
-			throw new Error(`File changed while it was read: ${filePath}`);
-		return content;
+		if (before.mtimeMs !== after.mtimeMs || before.size !== after.size) throw new Error(changedMessage);
+		return { content, stat: after };
 	} finally {
 		await handle.close();
 	}
+}
+
+export async function readRegularFileNoFollow(filePath: string): Promise<string> {
+	return (await readStableUtf8NoFollow(filePath)).content;
 }
 
 /** Match the platform's index-name casing rules. */
@@ -189,8 +196,6 @@ function descriptionFallback(body: string): string {
 	return (first?.replace(/^#{1,6}\s+/, "") ?? "").slice(0, 120);
 }
 
-const RESERVED_MEMORY_DIRECTORIES = new Set<string>(VCS_METADATA_DIRECTORIES);
-
 async function scanTopicsInternal(
 	memoryDir: string,
 	limit: number,
@@ -205,10 +210,7 @@ async function scanTopicsInternal(
 		caseSensitiveMatch: process.platform !== "win32",
 	});
 	const filenames = relativePaths.filter(
-		(path) =>
-			!isMemoryIndexPath(path) &&
-			includeFilename(path) &&
-			!path.split("/").some((part) => RESERVED_MEMORY_DIRECTORIES.has(part.toLowerCase())),
+		(path) => !isMemoryIndexPath(path) && includeFilename(path) && !containsVcsMetadataSegment(path),
 	);
 	const topics: MemoryTopic[] = [];
 	for (let offset = 0; offset < filenames.length; offset += TOPIC_SCAN_CONCURRENCY) {
@@ -382,22 +384,15 @@ export function lintMemoryContent(
 }
 
 async function fileSnapshot(filePath: string): Promise<{ content: string; baseline: ReadBaseline }> {
-	await rejectReparsePathAncestor(filePath);
-	const handle = await open(filePath, NO_FOLLOW_READ);
-	try {
-		const before = await handle.stat();
-		if (!before.isFile()) throw new Error(`Not a regular file: ${filePath}`);
-		const content = await handle.readFile({ encoding: "utf8" });
-		const after = await handle.stat();
-		if (before.mtimeMs !== after.mtimeMs || before.size !== after.size)
-			throw new Error(`File changed while it was read: ${filePath}. Read it again before editing.`);
-		return {
-			content,
-			baseline: { hash: sha256(content), mtimeMs: after.mtimeMs, size: after.size },
-		};
-	} finally {
-		await handle.close();
-	}
+	const { content, stat: after } = await readStableUtf8NoFollow(
+		filePath,
+		`Not a regular file: ${filePath}`,
+		`File changed while it was read: ${filePath}. Read it again before editing.`,
+	);
+	return {
+		content,
+		baseline: { hash: sha256(content), mtimeMs: after.mtimeMs, size: after.size },
+	};
 }
 
 export async function baseline(filePath: string): Promise<ReadBaseline> {
@@ -498,35 +493,30 @@ function dreamStateFile(paths: ProjectPaths): string {
 }
 
 async function readStateFile(filePath: string): Promise<ProjectMemoryState | undefined> {
-	let handle: Awaited<ReturnType<typeof open>>;
+	let raw: string;
 	try {
-		await rejectReparsePathAncestor(filePath);
-		handle = await open(filePath, NO_FOLLOW_READ);
+		raw = (
+			await readStableUtf8NoFollow(
+				filePath,
+				`Dream state is not a regular file: ${filePath}`,
+				`Dream state changed while it was read: ${filePath}`,
+			)
+		).content;
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 		throw error;
 	}
 	try {
-		const before = await handle.stat();
-		if (!before.isFile()) throw new Error(`Dream state is not a regular file: ${filePath}`);
-		const raw = await handle.readFile("utf8");
-		const after = await handle.stat();
-		if (before.mtimeMs !== after.mtimeMs || before.size !== after.size)
-			throw new Error(`Dream state changed while it was read: ${filePath}`);
-		try {
-			const parsed: unknown = JSON.parse(raw);
-			if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid shape");
-			const record = parsed as Record<string, unknown>;
-			if (record.schemaVersion !== undefined && record.schemaVersion !== 1) throw new Error("unsupported schema");
-			const value = record.lastDreamAt ?? record.lastSuccessfulDreamAt;
-			if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error("invalid timestamp");
-			return { schemaVersion: 1, lastDreamAt: value };
-		} catch (error) {
-			// Invalid or newer state cannot safely establish cadence or be overwritten.
-			throw new Error(`Invalid dream state at ${filePath}`, { cause: error });
-		}
-	} finally {
-		await handle.close();
+		const parsed: unknown = JSON.parse(raw);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("invalid shape");
+		const record = parsed as Record<string, unknown>;
+		if (record.schemaVersion !== undefined && record.schemaVersion !== 1) throw new Error("unsupported schema");
+		const value = record.lastDreamAt ?? record.lastSuccessfulDreamAt;
+		if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new Error("invalid timestamp");
+		return { schemaVersion: 1, lastDreamAt: value };
+	} catch (error) {
+		// Invalid or newer state cannot safely establish cadence or be overwritten.
+		throw new Error(`Invalid dream state at ${filePath}`, { cause: error });
 	}
 }
 
