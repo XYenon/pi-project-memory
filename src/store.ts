@@ -136,19 +136,24 @@ export async function backfillIndex(memoryDir: string): Promise<boolean> {
 	return publishFile(join(await realpath(memoryDir), INDEX_FILE), content, undefined, true);
 }
 
-export async function readIndex(memoryDir: string): Promise<string> {
-	// Optional prompt-index boundary, matching Claude's XNe/BJn loaders: an
-	// unreadable index or failed backfill omits index context for this request.
-	// Reads follow local private memory symlinks; lock readers remain no-follow.
+export async function readExistingIndex(memoryDir: string): Promise<string | undefined> {
 	const indexPath = join(memoryDir, INDEX_FILE);
 	try {
 		return truncateIndex(await readFile(indexPath, "utf8"));
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") return "";
+		return (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : "";
 	}
+}
+
+export async function readIndex(memoryDir: string): Promise<string> {
+	// Optional prompt-index boundary, matching Claude's XNe/BJn loaders: an
+	// unreadable index or failed backfill omits index context for this request.
+	// Reads follow local private memory symlinks; lock readers remain no-follow.
+	const existing = await readExistingIndex(memoryDir);
+	if (existing !== undefined) return existing;
 	try {
 		await backfillIndex(memoryDir);
-		return truncateIndex(await readFile(indexPath, "utf8"));
+		return truncateIndex(await readFile(join(memoryDir, INDEX_FILE), "utf8"));
 	} catch {
 		return "";
 	}

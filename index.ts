@@ -54,6 +54,7 @@ import {
 	listOtherSessionIds,
 	type MarkdownSnapshotEntry,
 	memoryPathFromToolInput,
+	readExistingIndex,
 	readIndex,
 	readMarkdownFileSnapshot,
 	readState,
@@ -508,21 +509,25 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		else if (state.memoryIndexPrompt === undefined)
 			preparationTimedOut = (await waitWithTimeout(prefetch.preparation, remainingRecallTime(prefetch))) === null;
 		if (!current()) return;
-		// A missing index would start another scan of the same stalled topics. Retry next turn.
-		if (!preparationTimedOut && state.memoryIndexPrompt === undefined) {
-			const prompt = indexPrompt(await readIndex(paths.memoryDir), paths.memoryDir);
+		if (state.memoryIndexPrompt === undefined) {
+			// A missing index would start another scan of the same stalled topics. Read an
+			// existing index immediately, and defer only backfill when preparation timed out.
+			const index = preparationTimedOut ? await readExistingIndex(paths.memoryDir) : await readIndex(paths.memoryDir);
 			if (!current()) return;
-			const indexSnapshot = await snapshotMarkdownFile(
-				paths.memoryDir,
-				"MEMORY.md",
-				state.turnSnapshot.get("MEMORY.md"),
-			);
-			if (!current()) return;
-			state.memoryIndexPrompt = prompt;
-			if (indexSnapshot) state.turnSnapshot.set("MEMORY.md", indexSnapshot);
-			else state.turnSnapshot.delete("MEMORY.md");
-			state.loadedMemoryPaths.add("MEMORY.md");
-			state.staleLoadedMemoryPaths.delete("MEMORY.md");
+			if (index !== undefined) {
+				const prompt = indexPrompt(index, paths.memoryDir);
+				const indexSnapshot = await snapshotMarkdownFile(
+					paths.memoryDir,
+					"MEMORY.md",
+					state.turnSnapshot.get("MEMORY.md"),
+				);
+				if (!current()) return;
+				state.memoryIndexPrompt = prompt;
+				if (indexSnapshot) state.turnSnapshot.set("MEMORY.md", indexSnapshot);
+				else state.turnSnapshot.delete("MEMORY.md");
+				state.loadedMemoryPaths.add("MEMORY.md");
+				state.staleLoadedMemoryPaths.delete("MEMORY.md");
+			}
 		}
 		event.systemPromptOptions.sections.auto_memory = mainMemoryPrompt(paths.memoryDir);
 		if (state.memoryIndexPrompt !== undefined)
@@ -781,25 +786,33 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		cancelIdleTimer(state);
 		const drain = (async () => {
 			await Promise.allSettled([...state.extractionPreparations]);
-			if (runtime === state && state.paths && !state.shutdownTimedOut)
-				await trackExtractionPreparation(state, () => scheduleExtraction(ctx, state, "shutdown"));
-			await Promise.allSettled([...state.maintenancePasses]);
+			try {
+				if (runtime === state && state.paths && !state.shutdownTimedOut)
+					await trackExtractionPreparation(state, () => scheduleExtraction(ctx, state, "shutdown"));
+			} catch {
+				// Shutdown extraction failure must not prevent draining other maintenance passes.
+			} finally {
+				await Promise.allSettled([...state.maintenancePasses]);
+			}
 		})();
-		// Claude Code's extraction drainer waits up to 60 seconds before teardown.
-		const completed = await waitWithTimeout(
-			drain.then(() => true),
-			60_000,
-		);
-		if (!completed) {
-			state.shutdownTimedOut = true;
-			invalidatePasses(state);
-			await waitWithTimeout(
-				drain.catch(() => {}),
-				1_000,
+		try {
+			// Claude Code's extraction drainer waits up to 60 seconds before teardown.
+			const completed = await waitWithTimeout(
+				drain.then(() => true),
+				60_000,
 			);
+			if (!completed) {
+				state.shutdownTimedOut = true;
+				invalidatePasses(state);
+				await waitWithTimeout(
+					drain.catch(() => {}),
+					1_000,
+				);
+			}
+		} finally {
+			state.maintenanceStatus?.dispose();
+			if (runtime === state) runtime = undefined;
 		}
-		state.maintenanceStatus?.dispose();
-		if (runtime === state) runtime = undefined;
 	});
 
 	async function runMemoryCommand(args: string, ctx: ExtensionCommandContext): Promise<void> {

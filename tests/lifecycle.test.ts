@@ -386,6 +386,43 @@ test("shutdown extraction starts without waiting for a running dream", async (t)
 	}
 });
 
+test("shutdown drains running maintenance and cleans up when shutdown extraction fails", async (t) => {
+	const { extension, context, paths, faux, notices } = await createLifecycleHarness(t, {
+		config: { dream: { enabled: true }, extraction: { enabled: true } },
+	});
+	const finish = deferred<void>();
+	faux.setResponses([
+		async () => {
+			await finish.promise;
+			return fauxAssistantMessage("done");
+		},
+	]);
+	const dream = extension.commands.get("memory")!.handler("dream", context);
+	await eventually(() => faux.state.callCount === 1, "dream did not start");
+	const extractLock = join(paths.locksDir, "extract.lock");
+	const open = fs.open;
+	t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+		if (args[0] === extractLock) throw Object.assign(new Error("denied"), { code: "EACCES" });
+		return open(...args);
+	});
+	syncBuiltinESMExports();
+	let shutdownSettled = false;
+	const shutdown = extension.emit("session_shutdown", {}, context).finally(() => {
+		shutdownSettled = true;
+	});
+	try {
+		await new Promise((resolveDelay) => setTimeout(resolveDelay, 50));
+		assert.equal(shutdownSettled, false, "shutdown finished before draining running dream");
+	} finally {
+		finish.resolve();
+		await Promise.all([dream, shutdown]);
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	}
+	await extension.commands.get("memory")!.handler("status", context);
+	assert.match(notices.at(-1)!.message, /has not initialized/);
+});
+
 test("overlapping local maintenance commands share the in-process guard", async (t) => {
 	for (const role of ["extract", "dream"]) {
 		const { extension, context, faux, notices } = await createLifecycleHarness(t, {
@@ -1379,6 +1416,42 @@ test("slow snapshot preparation shares the recall deadline", async (t) => {
 	const sections: Record<string, string> = {};
 	await extension.emit("before_agent_start", { prompt: "continue", systemPromptOptions: { sections } }, context);
 	assert.match(sections.auto_memory_index ?? "", /Recovered index/);
+});
+
+test("slow snapshot preparation still injects an existing MEMORY.md on the first turn", async (t) => {
+	const { extension, context, paths, faux } = await createLifecycleHarness(t);
+	await writeFile(join(paths.memoryDir, "MEMORY.md"), "- [Existing](slow.md) — ready immediately\n");
+	const path = join(paths.memoryDir, "slow.md");
+	await writeFile(path, "---\ndescription: slow topic\n---\nfact");
+	const scanning = deferred();
+	const release = deferred();
+	const open = fs.open;
+	t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+		if (args[0] === path) {
+			scanning.resolve();
+			await release.promise;
+		}
+		return open(...args);
+	});
+	syncBuiltinESMExports();
+	faux.setResponses([fauxAssistantMessage(fauxToolCall("select_memories", { selected_memories: [] }))]);
+	const sections: Record<string, string> = {};
+	const start = extension.emit(
+		"before_agent_start",
+		{ prompt: "slow topic", systemPromptOptions: { sections } },
+		context,
+	);
+	try {
+		await scanning.promise;
+		const timer = setTimeout(() => release.resolve(), 3000);
+		assert.equal(await start, undefined);
+		clearTimeout(timer);
+	} finally {
+		release.resolve();
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	}
+	assert.match(sections.auto_memory_index ?? "", /ready immediately/);
 });
 
 test("recall prefetch waits two seconds, then delivers a late Pi steering message once", async (t) => {
