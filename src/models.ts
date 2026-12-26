@@ -591,7 +591,8 @@ export async function runChildAgent(options: {
 								tools: memoryTools,
 								assistantMessage: last,
 								context: { messages, tools: memoryTools },
-								signal: options?.signal ?? signal,
+								signal:
+									signal && options?.signal ? AbortSignal.any([signal, options.signal]) : (options?.signal ?? signal),
 								beforeToolCall,
 								onUpdate: options?.onUpdate,
 							},
@@ -600,16 +601,17 @@ export async function runChildAgent(options: {
 					scratchDir,
 				)
 			: { tools: memoryTools };
+		const parentTools = parentContext ? getCurrentTools(parentContext.messages) : [];
 		const fork =
 			parentContext &&
 			parentContext.model.provider === model.provider &&
 			parentContext.model.api === model.api &&
 			parentContext.model.id === model.id &&
 			parentContext.messages[0]?.role === "system" &&
-			getCurrentTools(parentContext.messages).every((declaration) => {
-				const executable = tools.find((tool) => tool.name === declaration.name);
+			tools.every((executable) => {
+				const declaration = parentTools.find((tool) => tool.name === executable.name);
 				return (
-					!executable ||
+					declaration &&
 					isDeepStrictEqual(
 						JSON.parse(JSON.stringify(executable.parameters)),
 						JSON.parse(JSON.stringify(declaration.parameters)),

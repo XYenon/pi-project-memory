@@ -159,6 +159,7 @@ function objectOrEmpty(value: unknown): Record<string, unknown> {
 }
 
 function parseFrontmatter(head: string): { metadata: Record<string, unknown>; body: string } {
+	head = head.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
 	if (!head.startsWith("---\n")) return { metadata: {}, body: head };
 	const closing = /\n---(?:\n|$)/.exec(head.slice(4));
 	if (!closing) return { metadata: {}, body: head };
@@ -229,10 +230,7 @@ async function scanTopicsInternal(
 					const head = buffer
 						.subarray(0, bytesRead)
 						.toString("utf8")
-						.replace(/^\uFEFF/, "")
-						.replace(/\r\n?/g, "\n")
-						.split("\n")
-						.slice(0, 30)
+						.split(/\r\n?|\n/, 30)
 						.join("\n");
 					const { metadata, body } = parseFrontmatter(head);
 					const nestedMetadata = objectOrEmpty(metadata.metadata);
@@ -407,7 +405,7 @@ export function sameBaseline(left: ReadBaseline, right: ReadBaseline): boolean {
 
 function baselineChanged(current: ReadBaseline | null, expected: ReadBaseline | null): boolean {
 	if (current === null || expected === null) return current !== expected;
-	return Math.floor(current.mtimeMs) > expected.mtimeMs && !sameBaseline(current, expected);
+	return !sameBaseline(current, expected);
 }
 
 async function publishFile(
@@ -754,6 +752,7 @@ export async function acquireLock(lockFile: string, staleMs: number): Promise<Lo
 		await recovery.writeFile(JSON.stringify(owner));
 	} catch (error) {
 		await recovery?.close().catch(() => {});
+		if (recovery) await rm(recoveryFile, { force: true }).catch(() => {});
 		if ((error as NodeJS.ErrnoException).code === "EEXIST") return null;
 		throw error;
 	}

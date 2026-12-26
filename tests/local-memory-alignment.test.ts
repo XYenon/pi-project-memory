@@ -145,7 +145,7 @@ test("background writes and edits follow internal file and directory symlinks", 
 	assert.equal(await readFile(outside, "utf8"), "outside\n");
 });
 
-test("background writes use Claude mtime gating without lock-busy failures", async (t) => {
+test("background writes reject stale content and allow mtime-only changes without lock-busy failures", async (t) => {
 	const env = await createToolWorkspace(t, "pi-memory-write-checks-");
 	const path = join(env.memoryDir, "fact.md");
 	await writeFile(path, "original\n");
@@ -166,6 +166,12 @@ test("background writes use Claude mtime gating without lock-busy failures", asy
 	const lease = await acquireLock(join(env.locksDir, "files", `${sha256(path)}.lock`), 60_000);
 	assert.ok(lease);
 	try {
+		const stale = await tools.get("write")!.execute("stale", { path, content: "lost update\n" });
+		assert.equal(stale.isError, true);
+		assert.match(JSON.stringify(stale.content), /modified since it was read/);
+		assert.equal(await readFile(path, "utf8"), "external\n");
+		await tools.get("read")!.execute("reread", { path });
+		await utimes(path, before.atime, new Date(3000));
 		const result = await tools.get("write")!.execute("write", { path, content: "updated\n" });
 		assert.notEqual(result.isError, true, JSON.stringify(result));
 		assert.equal(await readFile(path, "utf8"), "updated\n");

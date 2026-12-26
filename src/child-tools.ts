@@ -451,10 +451,15 @@ export function createChildTools(env: ToolEnvironment): AgentState["tools"] {
 					signal,
 					onUpdate,
 				);
-				assertChildRunAllowed(env, signal);
 				const details = result.details as { fullOutputPath?: string } | undefined;
 				const structured = result.structuredContent as { full_output_path?: string } | undefined;
 				const source = details?.fullOutputPath ?? structured?.full_output_path;
+				try {
+					assertChildRunAllowed(env, signal);
+				} catch (error) {
+					if (source) await rm(source, { force: true }).catch(() => {});
+					throw error;
+				}
 				if (source) {
 					const target = join(env.scratchDir, `bash-${randomUUID()}.log`);
 					await relocateToolOutput(result, source, target);

@@ -7,6 +7,10 @@ import { type Context, normalizeContext, toToolDeclaration } from "@earendil-wor
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import {
 	convertToLlm,
+	createBashTool,
+	createEditTool,
+	createFindTool,
+	createGrepTool,
 	createReadTool,
 	createWriteTool,
 	type EntryRenderer,
@@ -2010,6 +2014,17 @@ test("memory index stays cached until compaction, navigation, reload, or session
 	}
 });
 
+function parentToolDeclarations(root: string) {
+	return [
+		createReadTool(root),
+		createBashTool(root),
+		createEditTool(root),
+		createFindTool(root),
+		createGrepTool(root),
+		createWriteTool(root),
+	].map((tool) => toToolDeclaration(tool));
+}
+
 test("maintenance forks preserve the parent prefix and cache while executing only restricted tools", async (t) => {
 	for (const command of ["extract", "dream"]) {
 		const harness = await createLifecycleHarness(t, {
@@ -2026,8 +2041,7 @@ test("maintenance forks preserve the parent prefix and cache while executing onl
 				content: "cached parent prompt",
 				sections: { auto_memory_index: "cached index" },
 				toolsAdded: [
-					toToolDeclaration(createReadTool(harness.projectRoot)),
-					toToolDeclaration(createWriteTool(harness.projectRoot)),
+					...parentToolDeclarations(harness.projectRoot),
 					{ name: "parent_only", description: "Parent extension tool", parameters: { type: "object", properties: {} } },
 				].map((declaration) => ({
 					...declaration,
@@ -2107,6 +2121,7 @@ test("maintenance uses an independent prefix when the model, schema, or context 
 	for (const reason of [
 		"model",
 		"schema",
+		"missing-write",
 		"schema-type",
 		"schema-required",
 		"schema-constraint",
@@ -2126,21 +2141,22 @@ test("maintenance uses an independent prefix when the model, schema, or context 
 			},
 		});
 		if (reason === "blockImages") harness.extension.api.getSettings = () => ({ images: { blockImages: true } });
-		const declaration = structuredClone(toToolDeclaration(createWriteTool(harness.projectRoot)));
-		const parameters = declaration.parameters as any;
+		const toolsAdded = structuredClone(parentToolDeclarations(harness.projectRoot));
+		const writeIndex = toolsAdded.findIndex((tool) => tool.name === "write");
+		const parameters = toolsAdded[writeIndex]!.parameters as any;
 		if (reason === "schema-type") parameters.properties.path.type = "number";
 		if (reason === "schema-required") parameters.required = ["path"];
 		if (reason === "schema-constraint") parameters.properties.path.minLength = 2;
 		if (reason === "schema-array-order") parameters.required.reverse();
+		if (reason === "missing-write") toolsAdded.splice(writeIndex, 1);
+		if (reason === "schema")
+			toolsAdded.find((tool) => tool.name === "read")!.parameters = { type: "object", properties: {} };
 		const messages = [
 			{
 				role: "system",
 				content: "parent prefix",
 				timestamp: 1,
-				toolsAdded:
-					reason === "schema"
-						? [{ name: "read", description: "custom", parameters: { type: "object", properties: {} } }]
-						: [declaration],
+				toolsAdded,
 			},
 			{ role: "user", content: "old parent-only history", timestamp: 2 },
 		];

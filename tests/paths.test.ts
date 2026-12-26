@@ -20,6 +20,7 @@ import { promisify } from "node:util";
 import {
 	assertContainedMarkdown,
 	containsVcsMetadataSegment,
+	displayPath,
 	initializeProjectPaths,
 	isContainedPath,
 	isMarkdownPath,
@@ -416,6 +417,44 @@ test("isMarkdownPath is case-sensitive on POSIX and case-insensitive on Windows"
 	assert.equal(isMarkdownPath("FOO.MD", "linux"), false);
 	assert.equal(isMarkdownPath("foo.md", "linux"), true);
 	assert.equal(isMarkdownPath("foo.md.txt"), false);
+});
+
+test("project markers preserve trailing spaces in POSIX roots", async (t) => {
+	if (skipOnWindows(t, "trailing spaces in directory names")) return;
+	const root = join(await createTempDirectory(t, "pi-memory-marker-"), "project ");
+	await mkdir(root);
+	const paths = await resolveProjectPaths(root);
+	await initializeProjectPaths(paths);
+	assert.equal((await resolveProjectPaths(root)).baseDir, paths.baseDir);
+});
+
+test("Windows displayPath abbreviates the resolved path and preserves casing", () => {
+	const platform = process.platform;
+	try {
+		Object.defineProperty(process, "platform", { value: "win32" });
+		assert.equal(displayPath(`${homedir()}/Temp/../MyFile.md`), "~\\MyFile.md");
+	} finally {
+		Object.defineProperty(process, "platform", { value: platform });
+	}
+});
+
+test("Windows rejects a junction above project memory during resolution and initialization", async (t) => {
+	const root = await createTempDirectory(t, "pi-memory-ancestor-");
+	const project = join(root, "project");
+	const outside = join(root, "outside");
+	await mkdir(project);
+	await mkdir(outside);
+	const paths = await resolveProjectPaths(project, null, true);
+	await symlink(outside, join(project, ".pi"), "junction");
+	const platform = process.platform;
+	try {
+		Object.defineProperty(process, "platform", { value: "win32" });
+		await assert.rejects(resolveProjectPaths(project, null, true), /symlink or junction/);
+		await assert.rejects(initializeProjectPaths(paths), /symlink or junction/);
+		assert.deepEqual(await readdir(outside), []);
+	} finally {
+		Object.defineProperty(process, "platform", { value: platform });
+	}
 });
 
 test("Windows rejects a default memory root junction before canonicalizing it", async (t) => {

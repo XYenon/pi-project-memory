@@ -251,7 +251,7 @@ async function readProjectMarker(namespaceDir: string): Promise<string | undefin
 	const markerPath = join(namespaceDir, PROJECT_ROOT_MARKER);
 	for (let attempt = 0; attempt < 20; attempt++) {
 		try {
-			const marker = (await readFile(markerPath, "utf8")).trim();
+			const marker = (await readFile(markerPath, "utf8")).replace(/\r?\n$/, "");
 			if (marker) return marker;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -339,6 +339,7 @@ export async function resolveProjectPaths(
 	let memoryDir = configured ?? join(projectBaseDir, "memory");
 	if (process.platform === "win32") {
 		await rejectReparseRoot(memoryDir);
+		await rejectReparsePathAncestor(memoryDir);
 		memoryDir = await canonicalNamespacePath(memoryDir);
 	}
 	const memoryNamespace = namespaceHash(await canonicalNamespacePath(memoryDir));
@@ -372,8 +373,10 @@ async function ensurePrivateDirectory(path: string, label: string, followLinks =
 
 export async function initializeProjectPaths(paths: ProjectPaths): Promise<void> {
 	await ensurePrivateDirectory(paths.baseDir, "Project memory state root");
-	await ensurePrivateDirectory(paths.memoryDir, "Memory root", true);
 	await rejectReparseRoot(paths.memoryDir);
+	await rejectReparsePathAncestor(paths.memoryDir);
+	await ensurePrivateDirectory(paths.memoryDir, "Memory root", true);
+	await rejectReparsePathAncestor(paths.memoryDir);
 	await ensurePrivateDirectory(paths.locksDir, "Lock root");
 	const namespaceDir = paths.namespaceDir ?? paths.baseDir;
 	if (!(await reserveNamespace(namespaceDir, paths.projectRoot)))
@@ -384,8 +387,9 @@ export function displayPath(path: string): string {
 	const home = homedir();
 	if (process.platform === "win32") {
 		const foldedHome = win32.resolve(home).toLowerCase().replace(/\\+$/, "");
-		const foldedPath = win32.resolve(path).toLowerCase();
-		return foldedPath.startsWith(`${foldedHome}\\`) ? `~${path.slice(home.length)}` : path;
+		const resolvedPath = win32.resolve(path);
+		const foldedPath = resolvedPath.toLowerCase();
+		return foldedPath.startsWith(`${foldedHome}\\`) ? `~${resolvedPath.slice(foldedHome.length)}` : path;
 	}
 	return path.startsWith(`${home}${sep}`) ? `~${path.slice(home.length)}` : path;
 }

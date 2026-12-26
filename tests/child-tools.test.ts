@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readdirSync } from "node:fs";
 import { mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
@@ -14,6 +15,36 @@ import { createToolWorkspace, skipOnWindows } from "./helpers.ts";
 function toolMap(tools: ReturnType<typeof createChildTools>) {
 	return new Map(tools.map((tool) => [tool.name, tool]));
 }
+
+test("stale bash runs remove native output spills", async (t) => {
+	const env = await createToolWorkspace(t, "pi-memory-bash-spill-");
+	const shell = await probeShell();
+	if (!shell.available && !process.env.CI) return t.skip("Git Bash is unavailable");
+	const temp = join(env.root, "temp");
+	await mkdir(temp);
+	const key = process.platform === "win32" ? "TEMP" : "TMPDIR";
+	const previous = process.env[key];
+	process.env[key] = temp;
+	t.after(() => {
+		if (previous === undefined) delete process.env[key];
+		else process.env[key] = previous;
+	});
+	await writeFile(join(env.projectRoot, "large.txt"), "line\n".repeat(20000));
+	const tools = toolMap(
+		createChildTools({
+			...env,
+			mode: "extractor",
+			cwd: env.projectRoot,
+			scratchDir: env.root,
+			shell,
+			isCurrentGeneration: () => !readdirSync(temp).some((name) => name.startsWith("pi-bash-")),
+			touchedPaths: new Set(),
+		}),
+	);
+	const result = await tools.get("bash")!.execute("spill", { command: "cat large.txt" });
+	assert.match(JSON.stringify(result.content), /stale/);
+	assert.deepEqual(readdirSync(temp), []);
+});
 
 test("background bash executes with the default shell probe", async (t) => {
 	const { root, memoryDir, projectRoot, locksDir } = await createToolWorkspace(t, "pi-memory-probed-shell-");
