@@ -32,6 +32,7 @@ import {
 	initializeProjectPaths,
 	isContainedPath,
 	resolveProjectPaths,
+	resolveToolPath,
 } from "./src/paths.ts";
 import { PendingPrompt } from "./src/pending-prompt.ts";
 import {
@@ -106,6 +107,7 @@ interface RecallPrefetch {
 	controller: AbortController;
 	selectorHistory: SelectorHistoryEntry[];
 	selectorHistoryStart: number;
+	preparation: Promise<void>;
 	promise: Promise<RecallPrefetchResult>;
 	result?: RecallPrefetchResult;
 	consuming: boolean;
@@ -116,6 +118,9 @@ interface RecallPrefetch {
 }
 
 interface RuntimeState {
+	isCurrentRuntime: () => boolean;
+	extractionInFlight?: boolean;
+	dreamInFlight?: boolean;
 	appendEntry: ExtensionAPI["appendEntry"];
 	config: ProjectMemoryConfig;
 	getCodemode: () => ChildCodemodeOptions | undefined;
@@ -170,6 +175,7 @@ interface RuntimeState {
 
 export default function projectMemoryExtension(pi: ExtensionAPI) {
 	let runtime: RuntimeState | undefined;
+	let startSerial = 0;
 	let blockedByTrust = false;
 	const pendingPrompt = new PendingPrompt();
 	const backgroundUsage = processBackgroundUsage();
@@ -193,16 +199,24 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_start", async (event, ctx) => {
+		const serial = ++startSerial;
+		const previous = runtime;
+		runtime = undefined;
+		if (previous) {
+			cancelRecallPrefetch(previous);
+			cancelIdleTimer(previous);
+			invalidatePasses(previous);
+			previous.maintenanceStatus?.dispose();
+		}
 		pendingPrompt.hide(ctx);
-		runtime?.maintenanceStatus?.dispose();
-		runtime?.prefetch?.controller.abort();
+		const current = () => serial === startSerial && ctx.isProjectTrusted();
 		blockedByTrust = !ctx.isProjectTrusted();
 		if (blockedByTrust) {
-			runtime = undefined;
 			ctx.ui.notify("Project memory is disabled because this project is not trusted", "warning");
 			return;
 		}
 		const config = await loadConfig();
+		if (!current()) return;
 		const pinKey = `${ctx.cwd}\0${ctx.sessionManager.getSessionId()}`;
 		const pin = event.reason === "reload" ? directoryPins.get(pinKey) : undefined;
 		if (pin) Object.assign(config, pin);
@@ -212,8 +226,13 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 			if (directoryPins.size > 128 && oldest !== undefined) directoryPins.delete(oldest);
 		}
 		const paths = config.enabled ? await initializeRuntimePaths(ctx, config) : undefined;
+		if (!current()) return;
 		const recalled = await restoreRecalledPaths(ctx, paths?.memoryDir);
-		runtime = {
+		if (!current()) return;
+		const turnSnapshot = paths ? await snapshotMarkdown(paths.memoryDir) : new Map();
+		if (!current()) return;
+		const state: RuntimeState = {
+			isCurrentRuntime: () => runtime === state,
 			config,
 			getCodemode: () => {
 				if (!pi.getActiveTools().includes("codemode")) return undefined;
@@ -234,7 +253,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 			staleLoadedMemoryPaths: new Set(),
 			lastDisplayedStalePaths: "",
 			selectorHistory: [],
-			turnSnapshot: paths ? await snapshotMarkdown(paths.memoryDir) : new Map(),
+			turnSnapshot,
 			maintenancePasses: new Set(),
 			extractionPreparations: new Set(),
 			maintenanceSnapshots: new Map(),
@@ -251,6 +270,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 			backgroundUsage,
 			compactionCursorOutcome: undefined,
 		};
+		runtime = state;
 	});
 
 	function cancelRecallPrefetch(state: RuntimeState): void {
@@ -282,6 +302,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 			controller,
 			selectorHistory: [...state.selectorHistory],
 			selectorHistoryStart: state.selectorHistory.length,
+			preparation,
 			promise: Promise.resolve({ recalls: [] }),
 			consuming: false,
 			consumed: false,
@@ -322,22 +343,21 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 				throw error;
 			}
 		})();
-		prefetch.promise.then(
-			async (result) => {
+		prefetch.promise
+			.then(async (result) => {
 				prefetch.result = result;
 				if (prefetch.waiting && !prefetch.consumed && state.prefetch === prefetch) {
 					const message = await consumeRecallPrefetch(state, prefetch, ctx);
 					if (message) pi.sendMessage(message, { deliverAs: prefetch.deliverAs });
 				}
-			},
-			(error) => {
+			})
+			.catch((error) => {
 				if (controller.signal.aborted) return;
 				if (!state.selectorWarningShown) {
 					state.selectorWarningShown = true;
 					notifyError(ctx, "memory selector", error);
 				}
-			},
-		);
+			});
 		state.prefetch = prefetch;
 		return prefetch;
 	}
@@ -425,20 +445,26 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		const query = userProse(event.message);
 		if (!query) return;
 		state.inputSerial++;
-		if (state.activeExtraction || state.extractionPreparations.size > 0) state.trailingExtraction = true;
+		if (state.config.extraction.enabled && (state.extractionInFlight || state.extractionPreparations.size > 0))
+			state.trailingExtraction = true;
 		if (prepared) return;
 		const prefetch = startRecallPrefetch(state, query, ctx);
 		if (prefetch) prefetch.waiting = true;
 	});
+
+	function revokeTrustState(ctx: ExtensionContext, state: RuntimeState) {
+		cancelRecallPrefetch(state);
+		cancelIdleTimer(state);
+		invalidatePasses(state);
+		updateMaintenanceStatus(ctx, state);
+	}
 
 	pi.on("before_agent_start", async (event, ctx) => {
 		const state = runtime;
 		const paths = state?.paths;
 		if (state && !ctx.isProjectTrusted()) {
 			pendingPrompt.hide(ctx);
-			cancelRecallPrefetch(state);
-			invalidatePasses(state);
-			updateMaintenanceStatus(ctx, state);
+			revokeTrustState(ctx, state);
 			return;
 		}
 		if (!state?.config.enabled || !paths) return;
@@ -451,14 +477,21 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 				prefetch = startRecallPrefetch(state, query, ctx);
 			state.awaitingPreparedUserMessage = true;
 		}
+		const generation = state.generation;
+		const current = () => runtime === state && generation === state.generation && ctx.isProjectTrusted();
 		if (!prefetch) await captureExternalMemoryChanges(state);
+		else if (state.memoryIndexPrompt === undefined) await prefetch.preparation;
+		if (!current()) return;
 		if (state.memoryIndexPrompt === undefined) {
-			state.memoryIndexPrompt = indexPrompt(await readIndex(paths.memoryDir), paths.memoryDir);
+			const prompt = indexPrompt(await readIndex(paths.memoryDir), paths.memoryDir);
+			if (!current()) return;
 			const indexSnapshot = await snapshotMarkdownFile(
 				paths.memoryDir,
 				"MEMORY.md",
 				state.turnSnapshot.get("MEMORY.md"),
 			);
+			if (!current()) return;
+			state.memoryIndexPrompt = prompt;
 			if (indexSnapshot) state.turnSnapshot.set("MEMORY.md", indexSnapshot);
 			else state.turnSnapshot.delete("MEMORY.md");
 			state.loadedMemoryPaths.add("MEMORY.md");
@@ -532,7 +565,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		// baseline so a write racing between the two hooks is not hidden.
 		for (const [path, expected] of state.maintenanceSnapshots) {
 			const current = await snapshotMarkdownFile(paths.memoryDir, path, state.turnSnapshot.get(path));
-			if ((current?.hash ?? null) === expected) {
+			if (state.maintenanceSnapshots.get(path) === expected && (current?.hash ?? null) === expected) {
 				state.maintenanceSnapshots.delete(path);
 				// Advance only our own writes so later change detection does not
 				// announce them again as external edits.
@@ -549,7 +582,8 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		if (!ctx.isProjectTrusted()) {
 			if (
 				["read", "write", "edit"].includes(event.toolName) &&
-				memoryPathFromToolInput(paths.memoryDir, ctx.cwd, event.input)
+				(memoryPathFromToolInput(paths.memoryDir, ctx.cwd, event.input) ||
+					(await resolvesIntoMemory(paths.memoryDir, ctx.cwd, event.input)))
 			)
 				return { block: true, reason: "Project trust was revoked; project memory file access is denied" };
 			return;
@@ -559,7 +593,8 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 			if (!filePath) return;
 			const relativePath = relativeMemoryPath(paths.memoryDir, filePath);
 			const snapshot = await snapshotMarkdownFile(paths.memoryDir, relativePath, state.turnSnapshot.get(relativePath));
-			if (snapshot) state.readSnapshots.set(event.toolCallId, { path: relativePath, snapshot });
+			if (snapshot && runtime === state && state.paths === paths && ctx.isProjectTrusted())
+				state.readSnapshots.set(event.toolCallId, { path: relativePath, snapshot });
 		}
 	});
 
@@ -567,7 +602,9 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		const state = runtime;
 		const paths = state?.paths;
 		if (!state?.config.enabled || !paths) return;
-		if (event.isError) {
+		const generation = state.generation;
+		const currentResult = () => runtime === state && state.generation === generation && ctx.isProjectTrusted();
+		if (event.isError || !currentResult()) {
 			if (event.toolName === "read") state.readSnapshots.delete(event.toolCallId);
 			return;
 		}
@@ -582,7 +619,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 				beforeRead?.path === relativePath &&
 				currentSnapshot !== undefined &&
 				beforeRead.snapshot.hash === currentSnapshot.hash;
-			if (!unchangedDuringRead) return;
+			if (!unchangedDuringRead || !currentResult()) return;
 			state.turnSnapshot.set(relativePath, currentSnapshot);
 			// Claude suppresses recall only after the ordinary Read state records a
 			// complete view. Partial pages remain eligible for automatic recall.
@@ -601,8 +638,9 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		state.staleLoadedMemoryPaths.delete(relativePath);
 		try {
 			const current = await readMarkdownFileSnapshot(paths.memoryDir, relativePath);
-			if (!current) return;
+			if (!current || !currentResult()) return;
 			state.turnSnapshot.set(relativePath, current.snapshot);
+			if (relativePath !== "MEMORY.md") state.recalled.set(relativePath, current.snapshot.mtimeMs);
 			const warnings = lintMemoryContent(filePath, current.content, new Set(state.turnSnapshot.keys()));
 			if (warnings.length > 0) {
 				const reminder = `<system-reminder source="project-memory-lint">\nThe memory write succeeded, but it needs correction:\n${warnings.map((value) => `- ${value}`).join("\n")}\n</system-reminder>`;
@@ -620,9 +658,12 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 	pi.on("agent_settled", async (event, ctx) => {
 		pendingPrompt.hide(ctx);
 		const state = runtime;
+		state?.readSnapshots.clear();
 		if (!state?.config.enabled || !state.paths || !ctx.isProjectTrusted() || event.aborted || state.shuttingDown)
 			return;
+		const generation = state.generation;
 		await captureExternalMemoryChanges(state);
+		if (runtime !== state || generation !== state.generation || !ctx.isProjectTrusted()) return;
 		// Claude dispatches extraction and dream from the same settled turn, but
 		// does not serialize the two independent lock domains.
 		void trackExtractionPreparation(state, () => scheduleExtraction(ctx, state, "cadence")).catch((error) =>
@@ -666,6 +707,8 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		state.recallBytes = 0;
 		state.loadedMemoryPaths.clear();
 		state.staleLoadedMemoryPaths.clear();
+		state.lastDisplayedStalePaths = "";
+		state.readSnapshots.clear();
 	});
 
 	pi.on("session_compact_failed", () => {
@@ -680,11 +723,18 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 	pi.on("session_before_fork", cancelPrefetchForNavigation);
 	pi.on("session_before_tree", cancelPrefetchForNavigation);
 	pi.on("session_tree", async (_event, ctx) => {
-		pendingPrompt.hide(ctx);
 		const state = runtime;
-		if (!state) return;
+		if (!state || !ctx.isProjectTrusted()) return;
+		pendingPrompt.hide(ctx);
 		cancelRecallPrefetch(state);
-		state.recalled = await restoreRecalledPaths(ctx, state.paths?.memoryDir);
+		cancelIdleTimer(state);
+		invalidatePasses(state);
+		state.lastDisplayedStalePaths = "";
+		state.readSnapshots.clear();
+		const generation = state.generation;
+		const recalled = await restoreRecalledPaths(ctx, state.paths?.memoryDir);
+		if (runtime !== state || state.generation !== generation || !ctx.isProjectTrusted()) return;
+		state.recalled = recalled;
 		state.recallBytes = restoreRecallBytes(ctx);
 		state.loadedMemoryPaths = new Set(state.recalled.keys());
 		state.staleLoadedMemoryPaths.clear();
@@ -702,12 +752,10 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		cancelRecallPrefetch(state);
 		cancelIdleTimer(state);
 		const drain = (async () => {
-			await Promise.allSettled([...state.maintenancePasses]);
-			if (state.paths && !state.shutdownTimedOut)
+			await Promise.allSettled([...state.extractionPreparations]);
+			if (runtime === state && state.paths && !state.shutdownTimedOut)
 				await trackExtractionPreparation(state, () => scheduleExtraction(ctx, state, "shutdown"));
-			await Promise.allSettled(
-				[state.activeExtraction, state.activeDream].filter((value): value is Promise<ChildRunResult | null> => !!value),
-			);
+			await Promise.allSettled([...state.maintenancePasses]);
 		})();
 		// Claude Code's extraction drainer waits up to 60 seconds before teardown.
 		const completed = await waitWithTimeout(
@@ -723,7 +771,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 			);
 		}
 		state.maintenanceStatus?.dispose();
-		runtime = undefined;
+		if (runtime === state) runtime = undefined;
 	});
 
 	async function runMemoryCommand(args: string, ctx: ExtensionCommandContext): Promise<void> {
@@ -736,26 +784,40 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 				"error",
 			);
 		if (!ctx.isProjectTrusted()) {
-			invalidatePasses(state);
-			updateMaintenanceStatus(ctx, state);
+			revokeTrustState(ctx, state);
 			return ctx.ui.notify("Project trust was revoked; project memory is disabled", "error");
 		}
 		const command = args.trim() || "status";
 		if (command === "status") state.shell ??= await probeShell({ shellPath: state.config.shellPath });
 		if (command === "reload-config") {
 			const previous = state.config;
+			const generation = state.generation;
+			const current = () =>
+				runtime === state && state.config === previous && state.generation === generation && ctx.isProjectTrusted();
 			let next: ProjectMemoryConfig;
+			let enabled: Pick<RuntimeState, "paths" | "turnSnapshot" | "recalled"> | undefined;
+			let deferredDirectoryChange: boolean;
 			try {
 				next = await loadConfig();
+				if (!current()) return;
+				deferredDirectoryChange =
+					next.autoMemoryDirectory !== previous.autoMemoryDirectory ||
+					next.useProjectMemory !== previous.useProjectMemory ||
+					next.projectMemoryDirectory !== previous.projectMemoryDirectory;
+				Object.assign(next, directorySettings(previous));
+				if (!previous.enabled && next.enabled) {
+					const paths = await initializeRuntimePaths(ctx, next);
+					if (!current()) return;
+					const turnSnapshot = await snapshotMarkdown(paths.memoryDir);
+					if (!current()) return;
+					const recalled = await restoreRecalledPaths(ctx, paths.memoryDir);
+					if (!current()) return;
+					enabled = { paths, turnSnapshot, recalled };
+				}
 			} catch (error) {
-				return ctx.ui.notify(errorMessage(error), "error");
+				if (current()) ctx.ui.notify(errorMessage(error), "error");
+				return;
 			}
-			const deferredDirectoryChange =
-				next.autoMemoryDirectory !== previous.autoMemoryDirectory ||
-				next.useProjectMemory !== previous.useProjectMemory ||
-				next.projectMemoryDirectory !== previous.projectMemoryDirectory;
-			Object.assign(next, directorySettings(previous));
-			const enabledPaths = !previous.enabled && next.enabled ? await initializeRuntimePaths(ctx, next) : undefined;
 			cancelRecallPrefetch(state);
 			cancelIdleTimer(state);
 			if (previous.enabled) invalidatePasses(state);
@@ -769,9 +831,17 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 				state.paths = undefined;
 				state.turnSnapshot = new Map();
 				state.pendingMemoryUpdates.length = 0;
-			} else if (!previous.enabled && next.enabled && enabledPaths) {
-				state.paths = enabledPaths;
-				state.turnSnapshot = await snapshotMarkdown(enabledPaths.memoryDir);
+				state.staleLoadedMemoryPaths.clear();
+				state.lastDisplayedStalePaths = "";
+				state.maintenanceSnapshots.clear();
+				state.readSnapshots.clear();
+				state.recalled.clear();
+				state.loadedMemoryPaths.clear();
+				state.recallBytes = 0;
+			} else if (enabled) {
+				Object.assign(state, enabled);
+				state.loadedMemoryPaths = new Set(enabled.recalled.keys());
+				state.recallBytes = restoreRecallBytes(ctx);
 			}
 			if (
 				state.config.enabled &&
@@ -951,7 +1021,17 @@ async function captureExternalMemoryChanges(state: RuntimeState): Promise<void> 
 async function captureExternalMemoryChangesPass(state: RuntimeState): Promise<void> {
 	const paths = state.paths;
 	if (!paths) return;
-	const currentSnapshot = await snapshotMarkdown(paths.memoryDir, state.turnSnapshot);
+	const generation = state.generation;
+	const before = new Map(state.turnSnapshot);
+	const currentSnapshot = await snapshotMarkdown(paths.memoryDir, before);
+	if (!state.isCurrentRuntime() || generation !== state.generation) return;
+	// A tool result or turn_start may have advanced the baseline during the scan.
+	for (const [path, entry] of state.turnSnapshot) {
+		if (before.get(path) !== entry) currentSnapshot.set(path, entry);
+	}
+	for (const path of before.keys()) {
+		if (!state.turnSnapshot.has(path)) currentSnapshot.delete(path);
+	}
 	const changed = diffSnapshots(state.turnSnapshot, currentSnapshot);
 	const externalChanges = changed.filter((path) => {
 		if (!state.maintenanceSnapshots.has(path)) return true;
@@ -969,6 +1049,27 @@ async function captureExternalMemoryChangesPass(state: RuntimeState): Promise<vo
 	}
 	if (staleExternalPaths.length > 0) queueMemoryUpdate(state, "external", staleExternalPaths);
 	state.turnSnapshot = currentSnapshot;
+}
+
+async function resolvesIntoMemory(memoryDir: string, cwd: string, input: Record<string, unknown>): Promise<boolean> {
+	const raw = typeof input.path === "string" ? input.path : input.file_path;
+	if (typeof raw !== "string" || !raw) return false;
+	let target = resolveToolPath(cwd, raw);
+	try {
+		const root = await realpath(memoryDir);
+		for (;;) {
+			try {
+				return isContainedPath(root, await realpath(target));
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+				const parent = dirname(target);
+				if (parent === target) return false;
+				target = parent;
+			}
+		}
+	} catch {
+		return false;
+	}
 }
 
 async function safeMainMemoryTarget(memoryDir: string, filePath: string): Promise<boolean> {
@@ -1152,6 +1253,7 @@ interface OperationIdentity {
 
 function operationIsCurrent(state: RuntimeState, ctx: ExtensionContext, identity: OperationIdentity): boolean {
 	return (
+		state.isCurrentRuntime() &&
 		state.config.enabled &&
 		state.paths === identity.paths &&
 		state.config === identity.config &&
@@ -1174,7 +1276,7 @@ async function scheduleExtraction(
 	const inputSerial = state.inputSerial;
 	const trailingAtEntry = state.trailingExtraction;
 	if (state.shuttingDown && trigger !== "shutdown") return "failed";
-	if (!ctx.isProjectTrusted()) return "failed";
+	if (!operationIsCurrent(state, ctx, identity)) return "failed";
 
 	const projection = ctx.sessionManager.buildSessionProjection();
 	const sinceCursor = [...cursorSlice(ctx, state.cursorEntryId, projection)];
@@ -1205,21 +1307,26 @@ async function scheduleExtraction(
 		scheduleIdle(ctx, state);
 		return "failed";
 	}
-	if (state.activeExtraction) {
+	if (state.extractionInFlight) {
 		if (manual && ctx.hasUI) ctx.ui.notify("Memory extraction is already running; pending input will follow.", "info");
-		state.trailingExtraction = true;
+		if (state.config.extraction.enabled) state.trailingExtraction = true;
 		return "failed";
 	}
 	cancelIdleTimer(state);
 
-	const release = await acquireLock(join(paths.locksDir, "extract.lock"), 15 * 60_000);
-	if (!release) {
-		if (manual && ctx.hasUI) ctx.ui.notify("Memory extraction is already running in another process", "warning");
-		else if (!state.shuttingDown) scheduleIdle(ctx, state);
-		return "failed";
-	}
-	identity.lockIsValid = release.isValid;
+	state.extractionInFlight = true;
+	let release: Awaited<ReturnType<typeof acquireLock>> = null;
+	let stopValidityMonitor: (() => void) | undefined;
+	const abortController = new AbortController();
 	try {
+		release = await acquireLock(join(paths.locksDir, "extract.lock"), 15 * 60_000);
+		if (!operationIsCurrent(state, ctx, identity)) return "failed";
+		if (!release) {
+			if (manual && ctx.hasUI) ctx.ui.notify("Memory extraction is already running in another process", "warning");
+			else if (!state.shuttingDown) scheduleIdle(ctx, state);
+			return "failed";
+		}
+		identity.lockIsValid = release.isValid;
 		const abandoned = () =>
 			state.shutdownTimedOut ||
 			(state.shuttingDown && trigger !== "shutdown") ||
@@ -1240,9 +1347,10 @@ async function scheduleExtraction(
 		).length;
 		// Consume only the trailing request that this new pass is about; input
 		// during the child sets the flag again for the controller to flush afterward.
-		state.trailingExtraction = state.inputSerial !== inputSerial || (trigger !== "trailing" && trailingAtEntry);
-		const abortController = new AbortController();
-		const stopValidityMonitor = monitorOperationValidity(state, ctx, identity, abortController);
+		state.trailingExtraction =
+			state.config.extraction.enabled &&
+			(state.inputSerial !== inputSerial || (trigger !== "trailing" && trailingAtEntry));
+		stopValidityMonitor = monitorOperationValidity(state, ctx, identity, abortController);
 		state.extractionAbortController = abortController;
 		// A resumed session can extract before before_agent_start installs these rules.
 		const pass = runChildAgent({
@@ -1258,6 +1366,7 @@ async function scheduleExtraction(
 			isCurrentGeneration: () => operationIsCurrent(state, ctx, identity),
 			onUsage: (usage) => addUsage(state.backgroundUsage.extractor, usage),
 			onTouched: (path, hash) => {
+				if (!operationIsCurrent(state, ctx, identity) || abortController.signal.aborted) return;
 				state.maintenanceSnapshots.set(path, hash);
 				queueMemoryUpdate(state, "extract", [path]);
 			},
@@ -1280,13 +1389,12 @@ async function scheduleExtraction(
 				return result;
 			})
 			.catch((error) => {
+				if (!operationIsCurrent(state, ctx, identity) || abortController.signal.aborted) return null;
 				state.lastExtractionError = errorMessage(error);
 				notifyError(ctx, "memory extraction", error);
 				return null;
 			})
 			.finally(() => {
-				stopValidityMonitor();
-				if (state.extractionAbortController === abortController) state.extractionAbortController = undefined;
 				if (state.activeExtraction === pass) state.activeExtraction = undefined;
 				if (operationIsCurrent(state, ctx, identity)) updateMaintenanceStatus(ctx, state);
 			});
@@ -1295,18 +1403,25 @@ async function scheduleExtraction(
 		const result = await pass;
 		if (!result || !operationIsCurrent(state, ctx, identity) || abortController.signal.aborted) return "failed";
 	} finally {
-		await release();
-		if (state.trailingExtraction && !state.shuttingDown) scheduleIdle(ctx, state);
+		stopValidityMonitor?.();
+		if (state.extractionAbortController === abortController) state.extractionAbortController = undefined;
+		try {
+			await release?.();
+		} finally {
+			state.extractionInFlight = false;
+		}
+		if (state.config.extraction.enabled && state.trailingExtraction && !state.shuttingDown) scheduleIdle(ctx, state);
 	}
 	await flushTrailingExtraction(ctx, state);
 	return "consumed";
 }
 
 async function flushTrailingExtraction(ctx: ExtensionContext, state: RuntimeState): Promise<void> {
-	if (!state.trailingExtraction || state.shuttingDown || !ctx.isIdle()) return;
+	if (!state.config.extraction.enabled || !state.trailingExtraction || state.shuttingDown || !ctx.isIdle()) return;
+	const generation = state.generation;
 	state.trailingExtraction = false;
 	const outcome = await trackExtractionPreparation(state, () => scheduleExtraction(ctx, state, "trailing"));
-	if (outcome !== "consumed") {
+	if (outcome !== "consumed" && state.generation === generation && state.config.extraction.enabled) {
 		state.trailingExtraction = true;
 		scheduleIdle(ctx, state);
 	}
@@ -1320,114 +1435,130 @@ async function maybeDream(ctx: ExtensionContext, state: RuntimeState, manual: bo
 		return;
 	const identity: OperationIdentity = { generation: state.generation, paths, config: state.config };
 	const parentContext = state.parentContext && { ...state.parentContext, messages: [...state.parentContext.messages] };
-	if (state.activeDream) {
+	if (state.dreamInFlight) {
 		if (manual) ctx.ui.notify("Memory dream is already running", "warning");
 		return;
 	}
-	const persistent = await readState(paths);
-	const now = Date.now();
-	if (!manual && now - persistent.lastDreamAt < state.config.dream.minimumHours * 3_600_000) return;
-	if (!manual && now - state.lastDreamScanAt < state.config.dream.scanThrottleSeconds * 1000) return;
-	state.lastDreamScanAt = now;
-	const sessionDir = ctx.sessionManager.getSessionDir();
-	const sessionManagerScope = ctx.sessionManager as typeof ctx.sessionManager & {
-		usesDefaultSessionDir?: () => boolean;
-	};
-	const projectFilter =
-		typeof sessionManagerScope.usesDefaultSessionDir === "function" && sessionManagerScope.usesDefaultSessionDir()
-			? undefined
-			: paths.projectRoot;
-	const sessionIds = await listOtherSessionIds(
-		sessionDir,
-		ctx.sessionManager.getSessionFile(),
-		ctx.sessionManager.getSessionId(),
-		persistent.lastDreamAt,
-		projectFilter,
-	);
-	if (!manual && sessionIds.length < state.config.dream.minimumOtherSessions) return;
-	if (state.shuttingDown || !ctx.isProjectTrusted()) return;
-	const release = await acquireLock(join(paths.locksDir, "dream.lock"), 3_600_000);
-	if (!release) {
-		if (manual) ctx.ui.notify("Dream is already running in another process", "warning");
-		return;
-	}
-	identity.lockIsValid = release.isValid;
-	const previousDreamAt = persistent.lastDreamAt;
-	const startedAt = Date.now();
-	const abortController = new AbortController();
-	const stopValidityMonitor = monitorOperationValidity(state, ctx, identity, abortController);
-	let reservationCommitted = false;
-	let phase: "fork" | "completion" = "fork";
-	const rollbackReservation = async () => {
-		if (reservationCommitted && phase === "fork" && !abortController.signal.aborted)
-			await compareAndSwapLastDreamAt(paths, startedAt, previousDreamAt);
-	};
+	state.dreamInFlight = true;
 	try {
-		await release.assertValid();
-		if ((!manual && !ctx.isIdle()) || state.shuttingDown || !operationIsCurrent(state, ctx, identity)) return;
-		if (!(await compareAndSwapLastDreamAt(paths, previousDreamAt, startedAt, () => release.assertValid()))) return;
-		reservationCommitted = true;
-		if (!operationIsCurrent(state, ctx, identity)) {
-			abortController.abort();
+		const persistent = await readState(paths);
+		if (!operationIsCurrent(state, ctx, identity)) return;
+		const now = Date.now();
+		if (!manual && now - persistent.lastDreamAt < state.config.dream.minimumHours * 3_600_000) return;
+		if (!manual && now - state.lastDreamScanAt < state.config.dream.scanThrottleSeconds * 1000) return;
+		state.lastDreamScanAt = now;
+		const sessionDir = ctx.sessionManager.getSessionDir();
+		const sessionManagerScope = ctx.sessionManager as typeof ctx.sessionManager & {
+			usesDefaultSessionDir?: () => boolean;
+		};
+		const projectFilter =
+			typeof sessionManagerScope.usesDefaultSessionDir === "function" && sessionManagerScope.usesDefaultSessionDir()
+				? undefined
+				: paths.projectRoot;
+		const sessionIds = await listOtherSessionIds(
+			sessionDir,
+			ctx.sessionManager.getSessionFile(),
+			ctx.sessionManager.getSessionId(),
+			persistent.lastDreamAt,
+			projectFilter,
+		);
+		if (!manual && sessionIds.length < state.config.dream.minimumOtherSessions) return;
+		if (state.shuttingDown || !operationIsCurrent(state, ctx, identity)) return;
+		const release = await acquireLock(join(paths.locksDir, "dream.lock"), 3_600_000);
+		if (!release) {
+			if (manual) ctx.ui.notify("Dream is already running in another process", "warning");
 			return;
 		}
-		state.dreamAbortController = abortController;
-		const shell = await backgroundShell(ctx, state);
-		const dreamSource = sanitizeRecentMessages(
-			ctx.sessionManager.buildSessionProjection().messages,
-			Number.POSITIVE_INFINITY,
-		);
-		const pass = runChildAgent({
-			role: "dream",
-			prompt: dreamPrompt(paths, sessionDir, sessionIds, shell.available),
-			sourceMessages: dreamSource,
-			systemPrompt: childSystemPrompt(ctx, paths.memoryDir),
-			parentContext,
-			codemode: state.getCodemode(),
-			config: identity.config,
-			paths,
-			sessionDir,
-			shell,
-			isCurrentGeneration: () => operationIsCurrent(state, ctx, identity),
-			onUsage: (usage) => addUsage(state.backgroundUsage.dream, usage),
-			onTouched: (path, hash) => {
-				state.maintenanceSnapshots.set(path, hash);
-				queueMemoryUpdate(state, "dream", [path]);
-			},
-			signal: abortController.signal,
-			ctx,
-		})
-			.then((result) => {
-				// Any returned fork keeps its attempt time, including API errors and aborts.
-				phase = "completion";
-				if (!operationIsCurrent(state, ctx, identity) || abortController.signal.aborted) return result;
-				state.lastDreamError = result.error;
-				if (result.error) notifyError(ctx, "memory dream", result.error);
-				if (result.touchedPaths.length > 0) showMemoryUpdate(ctx, state, "dream");
-				else if (!result.error && manual && ctx.hasUI && !state.panelOpen)
-					ctx.ui.notify("No memory changes needed.", "info");
-				return result;
-			})
-			.catch(async (error) => {
-				state.lastDreamError = errorMessage(error);
+		identity.lockIsValid = release.isValid;
+		const previousDreamAt = persistent.lastDreamAt;
+		const startedAt = Date.now();
+		const abortController = new AbortController();
+		const stopValidityMonitor = monitorOperationValidity(state, ctx, identity, abortController);
+		let reservationCommitted = false;
+		let forkStarted = false;
+		let forkReturned = false;
+		const rollbackReservation = async () => {
+			if (reservationCommitted && (!forkStarted || (!forkReturned && !abortController.signal.aborted)))
+				await compareAndSwapLastDreamAt(paths, startedAt, previousDreamAt);
+		};
+		try {
+			await release.assertValid();
+			if ((!manual && !ctx.isIdle()) || state.shuttingDown || !operationIsCurrent(state, ctx, identity)) return;
+			state.dreamAbortController = abortController;
+			const abandoned = () =>
+				state.shuttingDown || !operationIsCurrent(state, ctx, identity) || abortController.signal.aborted;
+			const shell = await backgroundShell(ctx, state);
+			if (abandoned()) return;
+			const dreamSource = sanitizeRecentMessages(
+				ctx.sessionManager.buildSessionProjection().messages,
+				Number.POSITIVE_INFINITY,
+			);
+			const prompt = dreamPrompt(paths, sessionDir, sessionIds, shell.available);
+			const systemPrompt = childSystemPrompt(ctx, paths.memoryDir);
+			const codemode = state.getCodemode();
+			if (!(await compareAndSwapLastDreamAt(paths, previousDreamAt, startedAt, () => release.assertValid()))) return;
+			reservationCommitted = true;
+			if (abandoned()) {
 				await rollbackReservation();
-				notifyError(ctx, "memory dream", error);
-				return null;
+				return;
+			}
+			forkStarted = true;
+			const pass = runChildAgent({
+				role: "dream",
+				prompt,
+				sourceMessages: dreamSource,
+				systemPrompt,
+				parentContext,
+				codemode,
+				config: identity.config,
+				paths,
+				sessionDir,
+				shell,
+				isCurrentGeneration: () => operationIsCurrent(state, ctx, identity),
+				onUsage: (usage) => addUsage(state.backgroundUsage.dream, usage),
+				onTouched: (path, hash) => {
+					if (!operationIsCurrent(state, ctx, identity) || abortController.signal.aborted) return;
+					state.maintenanceSnapshots.set(path, hash);
+					queueMemoryUpdate(state, "dream", [path]);
+				},
+				signal: abortController.signal,
+				ctx,
 			})
-			.finally(() => {
-				if (state.activeDream === pass) state.activeDream = undefined;
-				if (operationIsCurrent(state, ctx, identity)) updateMaintenanceStatus(ctx, state);
-			});
-		state.activeDream = pass;
-		updateMaintenanceStatus(ctx, state);
-		await pass;
-	} catch (error) {
-		await rollbackReservation();
-		throw error;
+				.then((result) => {
+					// Any returned fork keeps its attempt time, including API errors and aborts.
+					forkReturned = true;
+					if (!operationIsCurrent(state, ctx, identity) || abortController.signal.aborted) return result;
+					state.lastDreamError = result.error;
+					if (result.error) notifyError(ctx, "memory dream", result.error);
+					if (result.touchedPaths.length > 0) showMemoryUpdate(ctx, state, "dream");
+					else if (!result.error && manual && ctx.hasUI && !state.panelOpen)
+						ctx.ui.notify("No memory changes needed.", "info");
+					return result;
+				})
+				.catch(async (error) => {
+					await rollbackReservation();
+					if (!operationIsCurrent(state, ctx, identity) || abortController.signal.aborted) return null;
+					state.lastDreamError = errorMessage(error);
+					notifyError(ctx, "memory dream", error);
+					return null;
+				})
+				.finally(() => {
+					if (state.activeDream === pass) state.activeDream = undefined;
+					if (operationIsCurrent(state, ctx, identity)) updateMaintenanceStatus(ctx, state);
+				});
+			state.activeDream = pass;
+			updateMaintenanceStatus(ctx, state);
+			await pass;
+		} catch (error) {
+			await rollbackReservation();
+			throw error;
+		} finally {
+			stopValidityMonitor();
+			if (state.dreamAbortController === abortController) state.dreamAbortController = undefined;
+			await release();
+		}
 	} finally {
-		stopValidityMonitor();
-		if (state.dreamAbortController === abortController) state.dreamAbortController = undefined;
-		await release();
+		state.dreamInFlight = false;
 	}
 }
 
@@ -1443,7 +1574,13 @@ function cancelIdleTimer(state: RuntimeState): void {
 }
 
 function scheduleIdle(ctx: ExtensionContext, state: RuntimeState): void {
-	if (state.config.extraction.idleFlushSeconds === 0 || state.idleTimer || state.shuttingDown) return;
+	if (
+		!state.config.extraction.enabled ||
+		state.config.extraction.idleFlushSeconds === 0 ||
+		state.idleTimer ||
+		state.shuttingDown
+	)
+		return;
 	const deadline = Date.now() + state.config.extraction.idleFlushSeconds * 1000;
 	const arm = () => {
 		state.idleTimer = setTimeout(

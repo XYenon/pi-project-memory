@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { access, chmod, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import fs, { access, chmod, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import test, { type TestContext } from "node:test";
 import { type Context, normalizeContext, toToolDeclaration } from "@earendil-works/pi-ai";
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -253,6 +255,267 @@ function mockMemoryPanel(context: ExtensionContext, interact: (component: Compon
 				});
 		});
 }
+
+test("a newer untrusted session supersedes an initializing session", async (t) => {
+	const { extension, context, notices } = await createLifecycleHarness(t);
+	const starting = extension.emit("session_start", {}, context);
+	await extension.emit("session_start", {}, { ...context, isProjectTrusted: () => false });
+	await starting;
+	await extension.commands.get("memory")!.handler("status", context);
+	assert.match(notices.at(-1)!.message, /until this project is trusted/);
+});
+
+test("dream rolls back a reservation when trust disappears before the fork", async (t) => {
+	const { extension, context, paths, faux } = await createLifecycleHarness(t, { config: { dream: { enabled: true } } });
+	const file = paths.dreamStateFile ?? paths.stateFile;
+	let revoked = false;
+	context.isProjectTrusted = () => {
+		if (existsSync(file) && JSON.parse(readFileSync(file, "utf8")).lastDreamAt > 0) revoked = true;
+		return !revoked;
+	};
+	await extension.commands.get("memory")!.handler("dream", context);
+	assert.ok(revoked);
+	assert.equal(faux.state.callCount, 0);
+	assert.equal((await readState(paths)).lastDreamAt, 0);
+});
+
+test("revoked trust blocks memory aliases including missing descendants", async (t) => {
+	const { extension, context, paths } = await createLifecycleHarness(t);
+	const alias = join(context.cwd, "alias");
+	await symlink(paths.memoryDir, alias, "junction");
+	await writeFile(join(paths.memoryDir, "topic.md"), "fact");
+	context.isProjectTrusted = () => false;
+	for (const [toolName, path] of [
+		["read", "alias/topic.md"],
+		["edit", "alias/topic.md"],
+		["write", "alias/sub/new.md"],
+	]) {
+		const result = await extension.emit("tool_call", { toolName, input: { path } }, context);
+		assert.equal((result as any)?.block, true, toolName);
+	}
+	assert.equal(
+		await extension.emit("tool_call", { toolName: "write", input: { path: "other.md" } }, context),
+		undefined,
+	);
+});
+
+test("revoked trust prevents tool reminders and tree restoration", async (t) => {
+	const { extension, context, paths } = await createLifecycleHarness(t);
+	const path = join(paths.memoryDir, "topic.md");
+	await writeFile(path, "missing frontmatter");
+	context.isProjectTrusted = () => false;
+	context.sessionManager.getBranch = () => {
+		throw new Error("untrusted branch read");
+	};
+	await extension.emit("session_tree", {}, context);
+	assert.equal(
+		await extension.emit("tool_result", { toolName: "write", input: { path }, content: [] }, context),
+		undefined,
+	);
+});
+
+test("failed reload initialization leaves memory disabled", async (t) => {
+	const { extension, context, paths, configFile, notices } = await createLifecycleHarness(t, {
+		config: { enabled: false },
+	});
+	await mkdir(dirname(paths.memoryDir), { recursive: true });
+	await writeFile(paths.memoryDir, "obstruction");
+	await writeFile(configFile, "{}");
+	const command = extension.commands.get("memory")!;
+	await command.handler("reload-config", context);
+	assert.equal(notices.at(-1)?.level, "error");
+	await command.handler("status", context);
+	assert.match(notices.at(-1)!.message, /Auto-memory: disabled/);
+});
+
+test("reload stops if trust is revoked while loading configuration", async (t) => {
+	const { extension, context, configFile, notices } = await createLifecycleHarness(t);
+	await writeFile(configFile, JSON.stringify({ enabled: false }));
+	const command = extension.commands.get("memory")!;
+	const reload = command.handler("reload-config", context);
+	context.isProjectTrusted = () => false;
+	await reload;
+	context.isProjectTrusted = () => true;
+	await command.handler("status", context);
+	assert.doesNotMatch(notices.at(-1)!.message, /Auto-memory: disabled/);
+});
+
+test("shutdown extraction starts without waiting for a running dream", async (t) => {
+	const { extension, context, faux } = await createLifecycleHarness(t, {
+		config: { dream: { enabled: true }, extraction: { enabled: true } },
+	});
+	const finish = deferred<void>();
+	faux.setResponses([
+		async () => {
+			await finish.promise;
+			return fauxAssistantMessage("done");
+		},
+		fauxAssistantMessage("extracted"),
+	]);
+	const dream = extension.commands.get("memory")!.handler("dream", context);
+	await eventually(() => faux.state.callCount === 1, "dream did not start");
+	const shutdown = extension.emit("session_shutdown", {}, context);
+	try {
+		await eventually(() => faux.state.callCount === 2, "shutdown extraction blocked by dream");
+	} finally {
+		finish.resolve();
+		await Promise.all([dream, shutdown]);
+	}
+});
+
+test("overlapping local maintenance commands share the in-process guard", async (t) => {
+	for (const role of ["extract", "dream"]) {
+		const { extension, context, faux, notices } = await createLifecycleHarness(t, {
+			config: { dream: { enabled: true }, extraction: { enabled: false } },
+		});
+		const command = extension.commands.get("memory")!;
+		const finish = deferred<void>();
+		faux.setResponses([
+			async () => {
+				await finish.promise;
+				return fauxAssistantMessage("done");
+			},
+		]);
+		const first = command.handler(role, context);
+		const second = command.handler(role, context);
+		try {
+			await eventually(() => notices.some((n) => /already running/.test(n.message)), "no busy notice");
+			assert.ok(!notices.some((n) => /another process/.test(n.message)), role);
+		} finally {
+			finish.resolve();
+			await Promise.all([first, second]);
+		}
+		assert.equal(faux.state.callCount, 1);
+	}
+});
+
+test("tree navigation and session replacement abort extraction and suppress late failures", async (t) => {
+	for (const hook of ["session_tree", "session_start"]) {
+		const { extension, context, notices } = await createLifecycleHarness(t);
+		const started = deferred<AbortSignal>();
+		const finish = deferred<void>();
+		context.modelRegistry.streamSimple = ((_model: unknown, _context: unknown, options: { signal: AbortSignal }) => ({
+			result: async () => {
+				started.resolve(options.signal);
+				await finish.promise;
+				throw new Error("obsolete failure");
+			},
+		})) as any;
+		const pass = extension.commands.get("memory")!.handler("extract", context);
+		const signal = await started.promise;
+		const change = extension.emit(hook, {}, context);
+		const aborted = signal.aborted;
+		finish.resolve();
+		await Promise.all([change, pass]);
+		assert.ok(aborted, hook);
+		assert.ok(!notices.some((n) => n.message.includes("obsolete failure")));
+	}
+});
+
+test("settle, compaction and tree navigation discard outstanding read snapshots", async (t) => {
+	const { extension, context, paths } = await createLifecycleHarness(t);
+	const path = join(paths.memoryDir, "old.md");
+	await writeFile(path, "old fact");
+	await utimes(path, 1, 1);
+	for (const hook of ["agent_settled", "session_compact", "session_tree"]) {
+		const read = { toolName: "read", toolCallId: hook, input: { path }, content: [{ type: "text", text: "old fact" }] };
+		await extension.emit("tool_call", read, context);
+		await extension.emit(hook, { aborted: true }, context);
+		assert.equal(await extension.emit("tool_result", read, context), undefined, hook);
+	}
+});
+
+test("late recall delivery failures reach the selector warning handler", async (t) => {
+	const { extension, context, faux, paths, notices } = await createLifecycleHarness(t);
+	await writeFile(join(paths.memoryDir, "topic.md"), "---\ndescription: queued topic\n---\nfact");
+	faux.setResponses([fauxAssistantMessage(fauxToolCall("select_memories", { selected_memories: ["topic.md"] }))]);
+	extension.api.sendMessage = () => {
+		throw new Error("delivery failed");
+	};
+	await extension.emit("message_end", { message: { role: "user", content: "queued topic" } }, context);
+	await eventually(
+		() => notices.some((n) => /memory selector.*delivery failed/.test(n.message)),
+		"missing delivery warning",
+	);
+});
+
+test("a scan finishing after a direct edit preserves the newer topic snapshot", async (t) => {
+	const { extension, context, paths } = await createLifecycleHarness(t);
+	const path = join(paths.memoryDir, "racing.md");
+	await writeFile(path, "original");
+	const open = fs.open;
+	let edited = false;
+	t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+		const handle = await open(...args);
+		if (args[0] === path && !edited) {
+			const close = handle.close.bind(handle);
+			t.mock.method(handle, "close", async () => {
+				await close();
+				// The scanner has read the old content but has not published its map yet.
+				edited = true;
+				await writeFile(path, "newer topic");
+				await extension.emit("tool_result", { toolName: "edit", input: { path }, content: [] }, context);
+			});
+		}
+		return handle;
+	});
+	syncBuiltinESMExports();
+	try {
+		await extension.emit("agent_before_settle", {}, context);
+	} finally {
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	}
+	assert.ok(edited);
+	const update = await extension.emit(
+		"before_agent_start",
+		{ prompt: "continue", systemPromptOptions: { sections: {} } },
+		context,
+	);
+	assert.equal(update, undefined, "the agent's own edit was reported as an external change");
+});
+
+test("manual-only extraction does not arm an idle retry for input arriving during the pass", async (t) => {
+	const { extension, context, faux } = await createLifecycleHarness(t, {
+		config: { extraction: { enabled: false, idleFlushSeconds: 1 } },
+	});
+	const finish = deferred<void>();
+	faux.setResponses([
+		async () => {
+			await finish.promise;
+			return fauxAssistantMessage("done");
+		},
+	]);
+	const pass = extension.commands.get("memory")!.handler("extract", context);
+	await eventually(() => faux.state.callCount === 1, "manual extraction did not start");
+	await extension.emit("message_end", { message: { role: "user", content: "continue" } }, context);
+	t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+	finish.resolve();
+	await pass;
+	let idleChecked = false;
+	context.isIdle = () => {
+		idleChecked = true;
+		return true;
+	};
+	t.mock.timers.tick(1001);
+	assert.equal(idleChecked, false);
+});
+
+test("successful direct writes and edits suppress redundant selection", async (t) => {
+	const { extension, context, faux, paths } = await createLifecycleHarness(t);
+	for (const toolName of ["write", "edit"]) {
+		const path = join(paths.memoryDir, `${toolName}.md`);
+		await writeFile(path, "---\ndescription: current topic\n---\nknown fact");
+		await extension.emit("tool_result", { toolName, input: { path }, content: [] }, context);
+	}
+	faux.setResponses([fauxAssistantMessage(fauxToolCall("select_memories", { selected_memories: [] }))]);
+	await extension.emit(
+		"before_agent_start",
+		{ prompt: "current topic", systemPromptOptions: { sections: {} } },
+		context,
+	);
+	assert.equal(faux.state.callCount, 0);
+});
 
 test("memory panel previews local files without charging recall or injecting context", async (t) => {
 	const h = await createLifecycleHarness(t, { config: { extraction: { enabled: false }, dream: { enabled: false } } });
