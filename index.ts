@@ -1,5 +1,5 @@
-import { lstat, realpath } from "node:fs/promises";
-import { dirname, join, relative, sep } from "node:path";
+import { lstat, readlink, realpath } from "node:fs/promises";
+import { dirname, join, parse, relative, resolve, sep } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Usage } from "@earendil-works/pi-ai";
 import {
@@ -347,8 +347,9 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 			.then(async (result) => {
 				prefetch.result = result;
 				if (prefetch.waiting && !prefetch.consumed && state.prefetch === prefetch) {
-					const message = await consumeRecallPrefetch(state, prefetch, ctx);
-					if (message) pi.sendMessage(message, { deliverAs: prefetch.deliverAs });
+					await consumeRecallPrefetch(state, prefetch, ctx, (message) =>
+						pi.sendMessage(message, { deliverAs: prefetch.deliverAs }),
+					);
 				}
 			})
 			.catch((error) => {
@@ -362,7 +363,12 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		return prefetch;
 	}
 
-	async function consumeRecallPrefetch(state: RuntimeState, prefetch: RecallPrefetch, ctx: ExtensionContext) {
+	async function consumeRecallPrefetch(
+		state: RuntimeState,
+		prefetch: RecallPrefetch,
+		ctx: ExtensionContext,
+		deliver?: (message: Parameters<ExtensionAPI["sendMessage"]>[0]) => void,
+	) {
 		if (
 			prefetch.consuming ||
 			prefetch.consumed ||
@@ -387,9 +393,6 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		);
 		if (state.prefetch !== prefetch || prefetch.generation !== state.generation || !ctx.isProjectTrusted())
 			return undefined;
-		prefetch.consumed = true;
-		const appendedHistory = prefetch.selectorHistory.slice(prefetch.selectorHistoryStart);
-		state.selectorHistory.push(...appendedHistory);
 		if (prefetch.result.failed && !state.recallWarningShown) {
 			state.recallWarningShown = true;
 			const failed = prefetch.result.failed as PromiseRejectedResult;
@@ -401,33 +404,54 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 			const loadedMtime = state.recalled.get(recall.filename);
 			return !state.recalled.has(recall.filename) || (Number.isFinite(loadedMtime) && loadedMtime !== recall.mtimeMs);
 		});
-		for (const recall of recalls) {
-			state.recalled.set(recall.filename, recall.mtimeMs);
-			state.loadedMemoryPaths.add(recall.filename);
-			state.staleLoadedMemoryPaths.delete(recall.filename);
-		}
-		const update = drainMemoryUpdates(state);
-		if (recalls.length === 0) return updateMessage(update)?.message;
+		// Stage the drain so a failed late send leaves updates and recall eligibility intact.
+		const staged = {
+			pendingMemoryUpdates: [...state.pendingMemoryUpdates],
+			staleLoadedMemoryPaths: new Set(state.staleLoadedMemoryPaths),
+			lastDisplayedStalePaths: state.lastDisplayedStalePaths,
+		};
+		for (const recall of recalls) staged.staleLoadedMemoryPaths.delete(recall.filename);
+		const update = drainMemoryUpdates(staged);
 		const memories = recalls.map((recall) => ({
 			path: recall.filename,
 			mtimeMs: recall.mtimeMs,
 			chars: recalledMemoryChargedContent(recall).length,
 		}));
 		const recalledChars = memories.reduce((total, memory) => total + memory.chars, 0);
+		const message =
+			recalls.length === 0
+				? updateMessage(update)?.message
+				: {
+						customType: RECALL_MESSAGE,
+						content: [update.content, recalledMemoriesPrompt(recalls)].filter(Boolean).join("\n\n"),
+						display: true,
+						details: {
+							updates: update.updates,
+							stalePaths: update.stalePaths,
+							recallChars: recalledChars,
+							files: recalls.map((recall) => recall.filename),
+							memories,
+							updatedPaths: update.paths,
+						},
+					};
+		try {
+			if (message) deliver?.(message);
+		} catch (error) {
+			// Even an identical retry needs a fresh selection after a failed send.
+			if (state.prefetch === prefetch) state.prefetch = undefined;
+			throw error;
+		} finally {
+			prefetch.consuming = false;
+		}
+		prefetch.consumed = true;
+		state.selectorHistory.push(...prefetch.selectorHistory.slice(prefetch.selectorHistoryStart));
+		for (const recall of recalls) {
+			state.recalled.set(recall.filename, recall.mtimeMs);
+			state.loadedMemoryPaths.add(recall.filename);
+		}
+		Object.assign(state, staged);
 		state.recallBytes += recalledChars;
-		return {
-			customType: RECALL_MESSAGE,
-			content: [update.content, recalledMemoriesPrompt(recalls)].filter(Boolean).join("\n\n"),
-			display: true,
-			details: {
-				updates: update.updates,
-				stalePaths: update.stalePaths,
-				recallChars: recalledChars,
-				files: recalls.map((recall) => recall.filename),
-				memories,
-				updatedPaths: update.paths,
-			},
-		};
+		return message;
 	}
 
 	pi.on("message_start", (event, ctx) => {
@@ -479,10 +503,13 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		}
 		const generation = state.generation;
 		const current = () => runtime === state && generation === state.generation && ctx.isProjectTrusted();
+		let preparationTimedOut = false;
 		if (!prefetch) await captureExternalMemoryChanges(state);
-		else if (state.memoryIndexPrompt === undefined) await prefetch.preparation;
+		else if (state.memoryIndexPrompt === undefined)
+			preparationTimedOut = (await waitWithTimeout(prefetch.preparation, remainingRecallTime(prefetch))) === null;
 		if (!current()) return;
-		if (state.memoryIndexPrompt === undefined) {
+		// A missing index would start another scan of the same stalled topics. Retry next turn.
+		if (!preparationTimedOut && state.memoryIndexPrompt === undefined) {
 			const prompt = indexPrompt(await readIndex(paths.memoryDir), paths.memoryDir);
 			if (!current()) return;
 			const indexSnapshot = await snapshotMarkdownFile(
@@ -498,7 +525,8 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 			state.staleLoadedMemoryPaths.delete("MEMORY.md");
 		}
 		event.systemPromptOptions.sections.auto_memory = mainMemoryPrompt(paths.memoryDir);
-		event.systemPromptOptions.sections.auto_memory_index = state.memoryIndexPrompt;
+		if (state.memoryIndexPrompt !== undefined)
+			event.systemPromptOptions.sections.auto_memory_index = state.memoryIndexPrompt;
 
 		if (!prefetch) return updateMessage(drainMemoryUpdates(state));
 		if (!prefetch.result) {
@@ -511,11 +539,10 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 				if (prefetch.waitingForModel) showWaiting();
 				else prefetch.onModelWait = showWaiting;
 			}
-			const remaining = Math.max(0, prefetch.startedAt + RECALL_PREFETCH_DEADLINE_MS - Date.now());
 			try {
 				await waitWithTimeout(
 					prefetch.promise.catch(() => undefined),
-					remaining,
+					remainingRecallTime(prefetch),
 				);
 			} finally {
 				prefetch.onModelWait = undefined;
@@ -729,6 +756,7 @@ export default function projectMemoryExtension(pi: ExtensionAPI) {
 		cancelRecallPrefetch(state);
 		cancelIdleTimer(state);
 		invalidatePasses(state);
+		updateMaintenanceStatus(ctx, state);
 		state.lastDisplayedStalePaths = "";
 		state.readSnapshots.clear();
 		const generation = state.generation;
@@ -1054,21 +1082,41 @@ async function captureExternalMemoryChangesPass(state: RuntimeState): Promise<vo
 async function resolvesIntoMemory(memoryDir: string, cwd: string, input: Record<string, unknown>): Promise<boolean> {
 	const raw = typeof input.path === "string" ? input.path : input.file_path;
 	if (typeof raw !== "string" || !raw) return false;
-	let target = resolveToolPath(cwd, raw);
+	const target = resolveToolPath(cwd, raw);
 	try {
-		const root = await realpath(memoryDir);
-		for (;;) {
-			try {
-				return isContainedPath(root, await realpath(target));
-			} catch (error) {
-				if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
-				const parent = dirname(target);
-				if (parent === target) return false;
-				target = parent;
-			}
+		const root = await realpath(memoryDir).catch((error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") return resolve(memoryDir);
+			throw error;
+		});
+		try {
+			return isContainedPath(root, await realpath(target));
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		}
+
+		// A missing leaf can be the destination of a link anywhere along the path.
+		let current = parse(target).root;
+		const pending = target.slice(current.length).split(sep).reverse();
+		let hops = 0;
+		for (let part = pending.pop(); part !== undefined; part = pending.pop()) {
+			const next = join(current, part);
+			const info = await lstat(next).catch((error: NodeJS.ErrnoException) => {
+				if (error.code === "ENOENT") return undefined;
+				throw error;
+			});
+			if (!info?.isSymbolicLink()) {
+				current = next;
+				continue;
+			}
+			if (++hops > 40) return true;
+			const link = await readlink(next);
+			const linkRoot = parse(link).root;
+			if (linkRoot) current = linkRoot;
+			pending.push(...link.slice(linkRoot.length).split(sep).reverse());
+		}
+		return isContainedPath(root, current);
 	} catch {
-		return false;
+		return true;
 	}
 }
 
@@ -1691,7 +1739,10 @@ interface MemoryUpdateMessage {
 	display: boolean;
 }
 
-function drainMemoryUpdates(state: RuntimeState, consume = true): MemoryUpdateMessage {
+function drainMemoryUpdates(
+	state: Pick<RuntimeState, "pendingMemoryUpdates" | "staleLoadedMemoryPaths" | "lastDisplayedStalePaths">,
+	consume = true,
+): MemoryUpdateMessage {
 	if (state.pendingMemoryUpdates.length === 0 && state.staleLoadedMemoryPaths.size === 0) {
 		if (consume) state.lastDisplayedStalePaths = "";
 		return { content: "", paths: [], updates: [], stalePaths: [], display: false };
@@ -1881,6 +1932,10 @@ function formatModel(model: string, ctx: ExtensionContext): string {
 	if (model !== "inherit") return model;
 	if (!ctx.model) return "inherit (no active model)";
 	return `inherit (${modelReference(ctx.model)})`;
+}
+
+function remainingRecallTime(prefetch: RecallPrefetch): number {
+	return Math.max(0, prefetch.startedAt + RECALL_PREFETCH_DEADLINE_MS - Date.now());
 }
 
 async function waitWithTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {

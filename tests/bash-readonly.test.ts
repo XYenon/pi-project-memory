@@ -90,8 +90,14 @@ test("rejects declarations, unset and unapproved standalone assignments", () => 
 	allows("LANG=C; git diff");
 });
 
+test("git grep treats option values and operands as data", () => {
+	for (const args of ["-eTODO -- README.md", "-fORDER.txt", "-- -O", "-neTODO", "-e -O", "-f -ORDER.txt"])
+		allows(`git grep ${args}`);
+	denies("git grep -e -- -O");
+});
+
 test("git grep cannot select a pager with short options", () => {
-	for (const option of ["-O", "-O pager", "-Opager", "-nOpager"]) denies(`git grep ${option} needle`);
+	for (const option of ["-O", "-O pager", "-Opager", "-nOpager", "-iO"]) denies(`git grep ${option} needle`);
 	allows("git diff -O order.txt");
 });
 

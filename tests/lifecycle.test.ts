@@ -299,6 +299,29 @@ test("revoked trust blocks memory aliases including missing descendants", async 
 	);
 });
 
+test("revoked trust blocks dangling links into memory", async (t) => {
+	const { extension, context, paths } = await createLifecycleHarness(t);
+	await symlink(relative(context.cwd, join(paths.memoryDir, "new.md")), join(context.cwd, "dangling.md"));
+	await symlink("dangling.md", join(context.cwd, "chain"));
+	context.isProjectTrusted = () => false;
+	for (const path of ["dangling.md", "chain/missing/topic.md"]) {
+		const result = await extension.emit("tool_call", { toolName: "write", input: { path } }, context);
+		assert.equal((result as any)?.block, true, path);
+	}
+});
+
+test("revoked trust blocks resolution errors but permits unrelated writes with no memory directory", async (t) => {
+	const { extension, context, paths } = await createLifecycleHarness(t);
+	context.isProjectTrusted = () => false;
+	const write = (path: string) => extension.emit("tool_call", { toolName: "write", input: { path } }, context);
+	await symlink("loop", join(context.cwd, "loop"));
+	assert.equal(((await write("loop")) as any)?.block, true);
+	await rm(paths.memoryDir, { recursive: true });
+	assert.equal(await write("other.md"), undefined);
+	await symlink(paths.memoryDir, paths.memoryDir);
+	assert.equal(((await write("other.md")) as any)?.block, true);
+});
+
 test("revoked trust prevents tool reminders and tree restoration", async (t) => {
 	const { extension, context, paths } = await createLifecycleHarness(t);
 	const path = join(paths.memoryDir, "topic.md");
@@ -391,7 +414,8 @@ test("overlapping local maintenance commands share the in-process guard", async 
 
 test("tree navigation and session replacement abort extraction and suppress late failures", async (t) => {
 	for (const hook of ["session_tree", "session_start"]) {
-		const { extension, context, notices } = await createLifecycleHarness(t);
+		const { extension, context, notices, editorSnapshots } = await createLifecycleHarness(t);
+		context.mode = "tui";
 		const started = deferred<AbortSignal>();
 		const finish = deferred<void>();
 		context.modelRegistry.streamSimple = ((_model: unknown, _context: unknown, options: { signal: AbortSignal }) => ({
@@ -403,11 +427,17 @@ test("tree navigation and session replacement abort extraction and suppress late
 		})) as any;
 		const pass = extension.commands.get("memory")!.handler("extract", context);
 		const signal = await started.promise;
+		const active = editorSnapshots.at(-1);
 		const change = extension.emit(hook, {}, context);
+		const afterNavigation = editorSnapshots.at(-1);
 		const aborted = signal.aborted;
 		finish.resolve();
 		await Promise.all([change, pass]);
 		assert.ok(aborted, hook);
+		if (hook === "session_tree") {
+			assert.match(active ?? "", /Memory: Extracting/);
+			assert.doesNotMatch(afterNavigation ?? "", /Memory:/);
+		}
 		assert.ok(!notices.some((n) => n.message.includes("obsolete failure")));
 	}
 });
@@ -427,7 +457,18 @@ test("settle, compaction and tree navigation discard outstanding read snapshots"
 
 test("late recall delivery failures reach the selector warning handler", async (t) => {
 	const { extension, context, faux, paths, notices } = await createLifecycleHarness(t);
-	await writeFile(join(paths.memoryDir, "topic.md"), "---\ndescription: queued topic\n---\nfact");
+	const path = join(paths.memoryDir, "topic.md");
+	await writeFile(path, "old fact");
+	await utimes(path, 1, 1);
+	const read = {
+		toolName: "read",
+		toolCallId: "topic",
+		input: { path },
+		content: [{ type: "text", text: "old fact" }],
+	};
+	await extension.emit("tool_call", read, context);
+	await extension.emit("tool_result", read, context);
+	await writeFile(path, "---\ndescription: queued topic\n---\nnew fact");
 	faux.setResponses([fauxAssistantMessage(fauxToolCall("select_memories", { selected_memories: ["topic.md"] }))]);
 	extension.api.sendMessage = () => {
 		throw new Error("delivery failed");
@@ -437,6 +478,21 @@ test("late recall delivery failures reach the selector warning handler", async (
 		() => notices.some((n) => /memory selector.*delivery failed/.test(n.message)),
 		"missing delivery warning",
 	);
+	await extension.commands.get("memory")!.handler("status", context);
+	assert.match(notices.at(-1)!.message, /Recall: 0\/61440/);
+	await writeFile(join(paths.memoryDir, "extra.md"), "---\ndescription: queued topic addition\n---\nextra fact");
+	faux.setResponses([
+		fauxAssistantMessage(fauxToolCall("select_memories", { selected_memories: ["topic.md", "extra.md"] })),
+	]);
+	const retry = await extension.emit(
+		"before_agent_start",
+		{ prompt: "queued topic", systemPromptOptions: { sections: {} } },
+		context,
+	);
+	assert.match((retry as any).message.content, /new fact/);
+	assert.match((retry as any).message.content, /extra fact/);
+	assert.deepEqual((retry as any).message.details.updatedPaths, ["topic.md"]);
+	assert.deepEqual((retry as any).message.details.stalePaths, []);
 });
 
 test("a scan finishing after a direct edit preserves the newer topic snapshot", async (t) => {
@@ -1283,6 +1339,46 @@ test("successful compaction resets recall state even when extraction is disabled
 	)) as any;
 	assert.match(result.message.content, /current fact/);
 	assert.equal(harness.faux.state.callCount, 1);
+});
+
+test("slow snapshot preparation shares the recall deadline", async (t) => {
+	const { extension, context, paths, faux } = await createLifecycleHarness(t);
+	const path = join(paths.memoryDir, "slow.md");
+	await writeFile(path, "---\ndescription: slow topic\n---\nfact");
+	const scanning = deferred();
+	const release = deferred();
+	const open = fs.open;
+	t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+		if (args[0] === path) {
+			scanning.resolve();
+			await release.promise;
+		}
+		return open(...args);
+	});
+	syncBuiltinESMExports();
+	faux.setResponses([fauxAssistantMessage(fauxToolCall("select_memories", { selected_memories: ["slow.md"] }))]);
+	const started = Date.now();
+	const start = extension.emit(
+		"before_agent_start",
+		{ prompt: "slow topic", systemPromptOptions: { sections: {} } },
+		context,
+	);
+	try {
+		await scanning.promise;
+		const timer = setTimeout(() => release.resolve(), 3000);
+		assert.equal(await start, undefined);
+		clearTimeout(timer);
+		assert.ok(Date.now() - started < 3000);
+	} finally {
+		release.resolve();
+		t.mock.restoreAll();
+		syncBuiltinESMExports();
+	}
+	await eventually(() => extension.sentMessages.length === 1, "missing late recall after preparation");
+	await writeFile(join(paths.memoryDir, "MEMORY.md"), "Recovered index");
+	const sections: Record<string, string> = {};
+	await extension.emit("before_agent_start", { prompt: "continue", systemPromptOptions: { sections } }, context);
+	assert.match(sections.auto_memory_index ?? "", /Recovered index/);
 });
 
 test("recall prefetch waits two seconds, then delivers a late Pi steering message once", async (t) => {

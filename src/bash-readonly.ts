@@ -1848,10 +1848,35 @@ const PASSIVE_GIT_SUBCOMMANDS = new Set([
 	"ls-tree",
 ]);
 
+function gitGrepUsesPager(argv: string[]): boolean {
+	for (let index = 2; index < argv.length; index++) {
+		const value = argv[index] ?? "";
+		if (value === "--") break;
+		if (value.startsWith("--")) {
+			if (
+				["--max-depth", "--threads", "--after-context", "--before-context", "--context", "--max-count"].includes(value)
+			)
+				index++;
+			continue;
+		}
+		if (!value.startsWith("-")) continue;
+		for (let i = 1; i < value.length; i++) {
+			const option = value.charAt(i);
+			if (option === "O") return true;
+			if ("efABCm".includes(option)) {
+				if (i === value.length - 1) index++;
+				break;
+			}
+		}
+	}
+	return false;
+}
+
 function classifyGit(argv: string[]): BashPathIntent[] | null {
 	const sub = argv[1];
 	if (
 		!sub ||
+		(sub === "grep" && gitGrepUsesPager(argv)) ||
 		argv
 			.slice(1)
 			.some(
@@ -1860,7 +1885,6 @@ function classifyGit(argv: string[]): BashPathIntent[] | null {
 					value.startsWith("--config-env") ||
 					value.startsWith("--exec-path") ||
 					value === "--show-signature" ||
-					(!["diff", "log", "show"].includes(sub) && /^-(?!-)[^O]*O/.test(value)) ||
 					["--exec", "--ext-diff", "--textconv", "--contents", "--output", "--filters", "--open-files-in-pager"].some(
 						(flag) => value === flag || value.startsWith(`${flag}=`),
 					) ||
@@ -1873,7 +1897,8 @@ function classifyGit(argv: string[]): BashPathIntent[] | null {
 		const paths: BashPathIntent[] = [];
 		for (let index = 2; index < argv.length; index++) {
 			const value = argv[index] ?? "";
-			if (["-O", "--order-file", "--exclude-from"].includes(value)) {
+			if (value === "--") break;
+			if ((value === "-O" && sub !== "grep") || ["--order-file", "--exclude-from"].includes(value)) {
 				const operand = argv[++index];
 				if (!operand) return null;
 				paths.push(path(operand, "option"));
